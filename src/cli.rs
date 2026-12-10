@@ -16,7 +16,6 @@ Usage:
   rk61-keyboard games                   show which game profile would be active right now
   rk61-keyboard modes                   list lighting effects
   rk61-keyboard info | debug            show the detected keyboard
-  rk61-keyboard frame-test              test: show one per-key frame (green) the way RK's software streams it
   rk61-keyboard service                 background helper (game profiles, idle dimming)
 Options: --dry-run (print packets, send nothing)";
 
@@ -60,18 +59,6 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             0
         }
         "service" => crate::service::run(),
-        "frame-test" => {
-            let leds: Vec<(u8, [u8; 3])> = protocol::LAYOUT.iter().map(|k| (k.led, [0, 255, 0])).collect();
-            match open().and_then(|kb| kb.send_frame(&leds)) {
-                Ok(status) => {
-                    println!("Sent one green frame (replies: {}).", status.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "));
-                    println!("1. Did all keys turn green?");
-                    println!("2. Now unplug the keyboard and plug it back in: is it back to your normal lighting?");
-                    0
-                }
-                Err(e) => fail(e),
-            }
-        }
         "modes" => {
             for (i, m) in MODES.iter().enumerate() {
                 let extra: Vec<&str> = [("color", m.1), ("direction", m.2)].iter().filter(|x| x.1).map(|x| x.0).collect();
