@@ -1,0 +1,29 @@
+# build output
+/target/
+/build/
+/dist/
+*.AppImage
+*.tar.gz
+SHA256SUMS.txt
+
+# logs and local environment
+*.log
+.env
+.env.*
+
+# personal settings: profiles and app state live in ~/.config/rk61-rgb, never in the repo
+profiles/
+settings.json
+top-row.txt
+device.lock
+*.local.json
+
+# editors and OS clutter
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Python cache (python/ version)
+__pycache__/
+*.pyc

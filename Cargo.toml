@@ -1,0 +1,29 @@
+[package]
+name = "rk61-keyboard"
+version = "0.1.0"
+authors = ["Elysium777"]
+edition = "2021"
+rust-version = "1.95"
+description = "Linux settings app for the Royal Kludge RK61 hot-swap RGB keyboard (USB 0c45:8016): lighting, per-key colours, key remapping and per-game profiles"
+license = "MIT"
+readme = "README.md"
+keywords = ["keyboard", "rgb", "royal-kludge", "rk61", "linux"]
+categories = ["hardware-support"]
+
+[lib]
+name = "rk61"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rk61-keyboard"
+path = "src/main.rs"
+
+[dependencies]
+# The window. Pinned to the exact version the GUI code was written against.
+eframe = "=0.38.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"   # no local debug symbols or build paths in the release binary

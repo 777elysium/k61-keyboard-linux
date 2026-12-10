@@ -1,0 +1,862 @@
+//! The native window (egui 0.38). It never talks to the keyboard directly: device writes go through
+//! the worker thread (src/worker.rs) and game detection runs in its own thread; both report back
+//! over channels.
+
+use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
+use rk61::device::Status;
+use rk61::protocol::{self, Key, MODES};
+use rk61::presets::{self, Highlights, Orientation, Rgb};
+use rk61::store::{Profile, Store};
+use rk61::worker::{self, Cmd, Event, Worker};
+use rk61::layer::{self, TopRow};
+use rk61::{games, service};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+const ACCENT: Color32 = Color32::from_rgb(108, 140, 255);
+const KEY_BG: Color32 = Color32::from_rgb(42, 46, 56);
+const WARN: Color32 = Color32::from_rgb(255, 195, 113);
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Lighting,
+    PerKey,
+    Keys,
+    Game,
+    Settings,
+}
+
+enum Dialog {
+    None,
+    New(String),
+    Rename(String),
+    Delete,
+}
+
+struct App {
+    worker: Worker,
+    games_rx: Receiver<Option<String>>,
+    layer_rx: Receiver<TopRow>,
+    top_row: Option<TopRow>,
+    store: Store,
+    sel: usize,
+    tab: Tab,
+    status: Option<Status>,
+    message: String,
+    error: bool,
+    busy: bool,
+    dialog: Dialog,
+    paint: [u8; 3],
+    remap_key: Option<&'static str>,
+    proc_text: String,
+    steam_text: String,
+    bind_for: usize,
+    running_game: Option<String>,
+    // preset generator
+    tt: [Rgb; 3],
+    tt_theme: Option<usize>,
+    gr_start: Rgb,
+    gr_end: Rgb,
+    gr_orient: Orientation,
+    gm_base: Rgb,
+    gm_bright: u8,
+    gm_high: Rgb,
+    gm_keys: Highlights,
+}
+
+fn spawn_game_watcher(ctx: egui::Context) -> Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || loop {
+        let st = Store::load();
+        let found = games::running_game(&st.profiles, &games::scan()).map(|p| p.name.clone());
+        if tx.send(found).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    rx
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> App {
+        let ctx = cc.egui_ctx.clone();
+        ctx.set_theme(egui::Theme::Dark);
+        let repaint = ctx.clone();
+        let worker = worker::spawn(move || repaint.request_repaint());
+        let games_rx = spawn_game_watcher(ctx.clone());
+        let (layer_tx, layer_rx) = mpsc::channel();
+        let repaint_layer = ctx.clone();
+        layer::watch(layer_tx, move || repaint_layer.request_repaint());
+        let store = Store::load();
+        let sel = store.profiles.iter().position(|p| p.name == store.settings.active).unwrap_or(0);
+        if store.wants_service() {
+            service::spawn();
+        }
+        let mut app = App {
+            worker,
+            games_rx,
+            layer_rx,
+            top_row: layer::last_known(),
+            store,
+            sel,
+            tab: Tab::Lighting,
+            status: None,
+            message: String::new(),
+            error: false,
+            busy: false,
+            dialog: Dialog::None,
+            paint: [255, 60, 60],
+            remap_key: None,
+            proc_text: String::new(),
+            steam_text: String::new(),
+            bind_for: usize::MAX,
+            running_game: None,
+            tt: [presets::THEMES[0].alphas, presets::THEMES[0].modifiers, presets::THEMES[0].accents],
+            tt_theme: Some(0),
+            gr_start: [0, 200, 255],
+            gr_end: [255, 0, 170],
+            gr_orient: Orientation::Horizontal,
+            gm_base: [255, 255, 255],
+            gm_bright: 15,
+            gm_high: [255, 40, 40],
+            gm_keys: Highlights::default(),
+        };
+        app.load_bind_text();
+        app
+    }
+
+    fn profile(&self) -> &Profile {
+        &self.store.profiles[self.sel]
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.store.save() {
+            self.say(format!("Couldn't save settings: {}", e), true);
+        }
+    }
+
+    fn say(&mut self, msg: impl Into<String>, error: bool) {
+        self.message = msg.into();
+        self.error = error;
+    }
+
+    fn send(&mut self, cmd: Cmd, what: &str) {
+        if self.worker.tx.send(cmd).is_ok() {
+            self.busy = true;
+            self.say(what.to_string(), false);
+        }
+    }
+
+    /// Make the selected profile the active one and send (part of) it to the keyboard.
+    fn activate(&mut self, cmd: fn(Profile) -> Cmd) {
+        self.store.settings.active = self.profile().name.clone();
+        self.save();
+        let p = self.profile().clone();
+        self.send(cmd(p), "Sending to the keyboard\u{2026}");
+    }
+
+    fn load_bind_text(&mut self) {
+        let (procs, steam) = (self.profile().processes.join(", "), self.profile().steam_ids.join(", "));
+        self.proc_text = procs;
+        self.steam_text = steam;
+        self.bind_for = self.sel;
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(ev) = self.worker.rx.try_recv() {
+            match ev {
+                Event::Status(s) => self.status = Some(s),
+                Event::Done(m) => {
+                    self.busy = false;
+                    self.say(m, false);
+                }
+                Event::Failed(m) => {
+                    self.busy = false;
+                    self.say(m, true);
+                }
+            }
+        }
+        while let Ok(g) = self.games_rx.try_recv() {
+            self.running_game = g;
+        }
+        while let Ok(t) = self.layer_rx.try_recv() {
+            self.top_row = Some(t);
+        }
+    }
+
+    // ------------------------------------------------------------ panels
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("RK61 Keyboard").strong());
+            ui.add_space(12.0);
+            let (dot, text) = match self.status {
+                Some(Status::Ready) => (Color32::from_rgb(74, 222, 128), "Keyboard connected"),
+                Some(Status::Missing) => (Color32::from_rgb(248, 113, 113), "Keyboard not found: plug in the USB cable"),
+                Some(Status::Permission) => (Color32::from_rgb(250, 204, 21), "Keyboard found, needs permission"),
+                None => (Color32::GRAY, "Checking\u{2026}"),
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.5, dot);
+            ui.label(text);
+            if layer::SUPPORTED {
+                ui.add_space(16.0);
+                let text = match self.top_row {
+                    Some(t) => format!("Top row: {}", t.label()),
+                    None => "Top row: press a number key".to_string(),
+                };
+                let colour = if self.top_row == Some(TopRow::FKeys) { WARN } else { Color32::from_gray(200) };
+                ui.label(RichText::new(text).color(colour)).on_hover_text(
+                    "Fn + Left Ctrl swaps the top row between 1\u{2013}0 and F1\u{2013}F12. The keyboard doesn't announce the \
+                     switch, so this shows the layer of your last top-row keypress (holding Fn can briefly show the other one).");
+            }
+            if self.status == Some(Status::Permission)
+                && ui.add_enabled(!self.busy, egui::Button::new("Allow access")).clicked()
+            {
+                self.send(Cmd::Grant, "Waiting for your password\u{2026}");
+            }
+        });
+    }
+
+    fn profiles_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("PROFILES").small().color(Color32::GRAY));
+        ui.add_space(4.0);
+        let mut clicked = None;
+        egui::ScrollArea::vertical().max_height((ui.available_height() - 130.0).max(80.0)).show(ui, |ui| {
+            for (i, p) in self.store.profiles.iter().enumerate() {
+                let mut text = p.name.clone();
+                if p.name == self.store.settings.active {
+                    text = format!("\u{2605} {}", text);
+                }
+                if self.running_game.as_deref() == Some(p.name.as_str()) {
+                    text = format!("{}  \u{25B6}", text);
+                }
+                let mut rt = RichText::new(text);
+                if p.is_bound() {
+                    rt = rt.color(WARN);
+                }
+                if ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(i == self.sel, rt)).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        if let Some(i) = clicked {
+            self.sel = i;
+            self.remap_key = None;
+            self.load_bind_text();
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        let is_default = self.sel == 0;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("New").clicked() {
+                self.dialog = Dialog::New(String::new());
+            }
+            if ui.add_enabled(!is_default, egui::Button::new("Rename")).clicked() {
+                self.dialog = Dialog::Rename(self.profile().name.clone());
+            }
+            if ui.add_enabled(!is_default, egui::Button::new("Delete")).clicked() {
+                self.dialog = Dialog::Delete;
+            }
+        });
+        let active = self.profile().name == self.store.settings.active;
+        if ui.add_enabled(!self.busy && !active, egui::Button::new("Use this profile").min_size(vec2(ui.available_width(), 28.0))).clicked() {
+            self.activate(Cmd::Apply);
+        }
+        ui.label(RichText::new("\u{2605} active   \u{25B6} game running   orange = linked to a game").small().color(Color32::GRAY));
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut action: Option<(String, String)> = None; // (kind, name)
+        let kind = match &self.dialog {
+            Dialog::None => return,
+            Dialog::New(_) => 0,
+            Dialog::Rename(_) => 1,
+            Dialog::Delete => 2,
+        };
+        if kind < 2 {
+            let new = kind == 0;
+            let title = if new { "New profile" } else { "Rename profile" };
+            let dialog = &mut self.dialog;
+            egui::Window::new(title).collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    if new {
+                        ui.label("It starts as a copy of the selected profile.");
+                    }
+                    let mut name_copy = String::new();
+                    if let Dialog::New(n) | Dialog::Rename(n) = dialog {
+                        ui.text_edit_singleline(n).request_focus();
+                        name_copy = n.trim().to_string();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(if new { "Create" } else { "Rename" }).clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            action = Some((if new { "new" } else { "rename" }.to_string(), name_copy.clone()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        } else {
+            let name = self.store.profiles[self.sel].name.clone();
+            egui::Window::new("Delete profile").collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label(format!("Delete \u{201c}{}\u{201d}? This can't be undone.", name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            action = Some(("delete".to_string(), name.clone()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        if let Some((kind, name)) = action {
+            match kind.as_str() {
+                "new" => {
+                    if self.store.name_ok(&name, None) {
+                        let mut p = self.profile().clone();
+                        p.name = name.clone();
+                        p.processes.clear();
+                        p.steam_ids.clear();
+                        self.store.profiles.push(p);
+                        self.sel = self.store.profiles.len() - 1;
+                        self.load_bind_text();
+                        self.save();
+                        self.say(format!("Created \u{201c}{}\u{201d}", name), false);
+                        close = true;
+                    } else {
+                        self.say("That name is empty or already used.", true);
+                    }
+                }
+                "rename" => {
+                    let old = self.profile().name.clone();
+                    if self.store.name_ok(&name, Some(&old)) {
+                        self.store.profiles[self.sel].name = name.clone();
+                        if self.store.settings.active == old {
+                            self.store.settings.active = name.clone();
+                        }
+                        self.save();
+                        self.say("Renamed", false);
+                        close = true;
+                    } else {
+                        self.say("That name is empty or already used.", true);
+                    }
+                }
+                _ => {
+                    let removed = self.store.profiles.remove(self.sel);
+                    self.sel = 0;
+                    self.load_bind_text();
+                    let was_active = removed.name == self.store.settings.active;
+                    if was_active {
+                        self.store.settings.active = self.store.profiles[0].name.clone();
+                    }
+                    self.save();
+                    if was_active {
+                        self.activate(Cmd::Apply);
+                    } else {
+                        self.say(format!("Deleted \u{201c}{}\u{201d}", removed.name), false);
+                    }
+                    close = true;
+                }
+            }
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    fn lighting_tab(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy;
+        let sel = self.sel;
+        let mut apply = false;
+        let mut off = false;
+        {
+            let l = &mut self.store.profiles[sel].light;
+            let (uses_color, uses_dir) = MODES.iter().find(|m| m.0 == l.mode).map(|m| (m.1, m.2))
+                .unwrap_or((false, false));
+            egui::Grid::new("lighting").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
+                ui.label("Effect");
+                egui::ComboBox::new("effect", "").width(220.0).selected_text(protocol::mode_label(&l.mode))
+                    .show_ui(ui, |ui| {
+                        for m in MODES.iter() {
+                            ui.selectable_value(&mut l.mode, m.0.to_string(), protocol::mode_label(m.0));
+                        }
+                        ui.separator();
+                        ui.selectable_value(&mut l.mode, "custom".to_string(), "Per-key colours");
+                        ui.selectable_value(&mut l.mode, "off".to_string(), "Off");
+                    });
+                ui.end_row();
+
+                ui.label("Colour");
+                ui.add_enabled_ui(uses_color, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!l.random, |ui| {
+                            ui.color_edit_button_srgb(&mut l.color);
+                        });
+                        ui.checkbox(&mut l.random, "Random colours");
+                    });
+                });
+                ui.end_row();
+
+                ui.label("Brightness");
+                ui.add(egui::Slider::new(&mut l.brightness, 0..=15));
+                ui.end_row();
+
+                ui.label("Speed");
+                ui.add_enabled_ui(l.mode != "static" && l.mode != "off" && l.mode != "custom", |ui| {
+                    ui.add(egui::Slider::new(&mut l.speed, 0..=15));
+                });
+                ui.end_row();
+
+                ui.label("Direction");
+                ui.add_enabled_ui(uses_dir, |ui| {
+                    egui::ComboBox::new("direction", "").selected_text(format!("Direction {}", l.direction + 1))
+                        .show_ui(ui, |ui| {
+                            for d in 0..4u8 {
+                                ui.selectable_value(&mut l.direction, d, format!("Direction {}", d + 1));
+                            }
+                        });
+                });
+                ui.end_row();
+            });
+        }
+        if self.store.profiles[sel].light.mode == "custom" {
+            ui.label(RichText::new("Set the colours in the Per-key colours tab.").color(Color32::GRAY));
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply").strong()).fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
+                apply = true;
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Lights off").min_size(vec2(120.0, 32.0))).clicked() {
+                off = true;
+            }
+        });
+        if off {
+            self.store.profiles[sel].light.mode = "off".into();
+            apply = true;
+        }
+        if apply {
+            self.activate(Cmd::Lighting);
+        }
+    }
+
+    /// Draws the RK61 and returns the key that was clicked (and whether it was a right-click).
+    fn keyboard(ui: &mut egui::Ui, look: impl Fn(&Key) -> (Color32, Option<String>, bool)) -> Option<(&'static Key, bool)> {
+        let width = ui.available_width().clamp(420.0, 860.0);
+        let s = width / 632.0;
+        let (area, _) = ui.allocate_exact_size(vec2(632.0 * s, 210.0 * s), Sense::hover());
+        let mut clicked = None;
+        for k in protocol::LAYOUT.iter() {
+            let r = Rect::from_min_size(area.min + vec2(k.x as f32 * s, k.y as f32 * s), vec2(k.w as f32 * s, k.h as f32 * s)).shrink(1.0);
+            let resp = ui.interact(r, ui.scope_id().with(k.id), Sense::click());
+            let (bg, sub, selected) = look(k);
+            let stroke = if selected {
+                Stroke::new(2.0_f32, ACCENT)
+            } else if resp.hovered() {
+                Stroke::new(1.0_f32, Color32::from_gray(170))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_gray(64))
+            };
+            let painter = ui.painter();
+            painter.rect_filled(r, 5.0, bg);
+            painter.rect_stroke(r, 5.0, stroke, egui::StrokeKind::Inside);
+            let lum = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+            let fg = if lum > 150.0 { Color32::BLACK } else { Color32::from_gray(230) };
+            let size = (11.0 * s).clamp(9.0, 14.0);
+            match sub {
+                Some(sub) => {
+                    painter.text(r.center() - vec2(0.0, size * 0.55), Align2::CENTER_CENTER, k.label, FontId::proportional(size), fg);
+                    painter.text(r.center() + vec2(0.0, size * 0.6), Align2::CENTER_CENTER, sub, FontId::proportional(size * 0.8), WARN);
+                }
+                None => {
+                    painter.text(r.center(), Align2::CENTER_CENTER, k.label, FontId::proportional(size), fg);
+                }
+            }
+            if resp.clicked() {
+                clicked = Some((k, false));
+            } else if resp.secondary_clicked() {
+                clicked = Some((k, true));
+            }
+        }
+        clicked
+    }
+
+    fn per_key_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Paint colour");
+            ui.color_edit_button_srgb(&mut self.paint);
+            ui.add_space(12.0);
+            ui.label(RichText::new("Click a key to paint it, right-click to make it black.").color(Color32::GRAY));
+        });
+        ui.add_space(8.0);
+        let sel = self.sel;
+        let colours = self.store.profiles[sel].per_key.clone();
+        let hit = Self::keyboard(ui, |k| {
+            let c = colours.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
+            (c.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(KEY_BG), None, false)
+        });
+        if let Some((k, right)) = hit {
+            let pk = &mut self.store.profiles[sel].per_key;
+            pk.retain(|(id, _)| id != k.id);
+            if !right {
+                pk.push((k.id.to_string(), self.paint));
+            }
+            self.save();
+        }
+        ui.add_space(10.0);
+        let busy = self.busy;
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            if ui.button("Fill all keys").clicked() {
+                let c = self.paint;
+                self.store.profiles[sel].per_key = protocol::LAYOUT.iter().map(|k| (k.id.to_string(), c)).collect();
+                self.save();
+            }
+            if ui.button("Clear all").clicked() {
+                self.store.profiles[sel].per_key.clear();
+                self.save();
+            }
+        });
+        ui.add_space(12.0);
+        if let Some(pk) = self.preset_panel(ui) {
+            self.store.profiles[sel].per_key = pk;
+            self.save();
+            self.say("Preview updated. Press \u{201c}Apply per-key colours\u{201d} to send it to the keyboard.", false);
+        }
+        ui.add_space(12.0);
+        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply per-key colours").strong()).fill(ACCENT).min_size(vec2(200.0, 32.0))).clicked() {
+            apply = true;
+        }
+        if apply {
+            self.store.profiles[sel].light.mode = "custom".into();
+            self.activate(Cmd::Lighting);
+        }
+        ui.label(RichText::new("Brightness comes from the Lighting tab.").small().color(Color32::GRAY));
+    }
+
+    /// Static layout generators. They only change the preview (and the profile file); the
+    /// keyboard is written only when "Apply per-key colours" is pressed.
+    fn preset_panel(&mut self, ui: &mut egui::Ui) -> Option<presets::PerKey> {
+        let mut out = None;
+        ui.label(RichText::new("Preset generator").strong());
+        ui.label(RichText::new("Fills the preview above in one click. You can still click keys to tweak them afterwards.")
+            .small().color(Color32::GRAY));
+
+        egui::CollapsingHeader::new("Two-tone keycap split").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Quick theme");
+                let current = self.tt_theme.map(|i| presets::THEMES[i].name).unwrap_or("Custom");
+                egui::ComboBox::new("tt-theme", "").width(160.0).selected_text(current).show_ui(ui, |ui| {
+                    for (i, th) in presets::THEMES.iter().enumerate() {
+                        if ui.selectable_label(self.tt_theme == Some(i), th.name).clicked() {
+                            self.tt_theme = Some(i);
+                            self.tt = [th.alphas, th.modifiers, th.accents];
+                            out = Some(presets::two_tone(th.alphas, th.modifiers, th.accents));
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                for (i, label) in ["Alphas", "Modifiers", "Accents"].iter().enumerate() {
+                    ui.label(*label);
+                    if ui.color_edit_button_srgb(&mut self.tt[i]).changed() {
+                        self.tt_theme = None;
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+            ui.label(RichText::new("Modifiers: Tab, Caps, Shift, Ctrl, Win, Alt, Menu, Fn, Enter, Backspace. Accents: Esc, Space.")
+                .small().color(Color32::GRAY));
+            if ui.button("Generate two-tone").clicked() {
+                out = Some(presets::two_tone(self.tt[0], self.tt[1], self.tt[2]));
+            }
+        });
+
+        egui::CollapsingHeader::new("Two-colour gradient").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Start");
+                ui.color_edit_button_srgb(&mut self.gr_start);
+                ui.add_space(8.0);
+                ui.label("End");
+                ui.color_edit_button_srgb(&mut self.gr_end);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Orientation");
+                egui::ComboBox::new("gr-orient", "").width(240.0).selected_text(self.gr_orient.label()).show_ui(ui, |ui| {
+                    for o in Orientation::ALL {
+                        ui.selectable_value(&mut self.gr_orient, o, o.label());
+                    }
+                });
+            });
+            if ui.button("Generate gradient").clicked() {
+                out = Some(presets::gradient(self.gr_start, self.gr_end, self.gr_orient));
+            }
+        });
+
+        egui::CollapsingHeader::new("Gaming key highlighter").show(ui, |ui| {
+            egui::Grid::new("gaming").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Base colour");
+                ui.color_edit_button_srgb(&mut self.gm_base);
+                ui.end_row();
+                ui.label("Base brightness");
+                ui.add(egui::Slider::new(&mut self.gm_bright, 0..=100).suffix("%"));
+                ui.end_row();
+                ui.label("Highlight colour");
+                ui.color_edit_button_srgb(&mut self.gm_high);
+                ui.end_row();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.gm_keys.wasd, "WASD");
+                ui.checkbox(&mut self.gm_keys.numbers, "Number row (1\u{2013}5)");
+                ui.checkbox(&mut self.gm_keys.left_mods, "Left modifiers");
+                ui.checkbox(&mut self.gm_keys.arrows, "Arrow cluster (RAlt / Menu / RCtrl / RShift)");
+            });
+            if ui.button("Generate highlights").clicked() {
+                out = Some(presets::gaming(self.gm_base, self.gm_bright, self.gm_high, self.gm_keys));
+            }
+        });
+        out
+    }
+
+    fn keys_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Click a key to choose what it does.").color(Color32::GRAY));
+        ui.add_space(8.0);
+        let sel = self.sel;
+        let keys = self.store.profiles[sel].keys.clone();
+        let current = self.remap_key;
+        let hit = Self::keyboard(ui, |k| {
+            let t = keys.iter().find(|(id, _)| id == k.id).map(|(_, t)| format!("\u{2192} {}", t));
+            let bg = if k.pos.is_none() { Color32::from_gray(30) } else { KEY_BG };
+            (bg, t, current == Some(k.id))
+        });
+        if let Some((k, _)) = hit {
+            if k.pos.is_some() {
+                self.remap_key = Some(k.id);
+            }
+        }
+        ui.add_space(10.0);
+        if let Some(id) = self.remap_key {
+            let label = protocol::key_by_id(id).map(|k| k.label).unwrap_or(id);
+            let now = self.store.profiles[sel].keys.iter().find(|(k, _)| k == id).map(|(_, t)| t.clone());
+            let mut choice = now.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(format!("{} does:", label));
+                egui::ComboBox::new("target", "").width(220.0)
+                    .selected_text(if choice.is_empty() { "Normal (default)".to_string() } else { choice.clone() })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut choice, String::new(), "Normal (default)");
+                        let mut group = "";
+                        for (name, g, _) in protocol::targets() {
+                            if g != group {
+                                ui.label(RichText::new(g).small().color(Color32::GRAY));
+                                group = g;
+                            }
+                            ui.selectable_value(&mut choice, name.clone(), name);
+                        }
+                    });
+            });
+            if choice != now.unwrap_or_default() {
+                let ks = &mut self.store.profiles[sel].keys;
+                ks.retain(|(k, _)| k != id);
+                if !choice.is_empty() {
+                    ks.push((id.to_string(), choice));
+                }
+                self.save();
+            }
+        }
+        ui.add_space(12.0);
+        let busy = self.busy;
+        let mut apply = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply keys").strong()).fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
+                apply = true;
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Reset all keys").min_size(vec2(140.0, 32.0))).clicked() {
+                reset = true;
+            }
+        });
+        if reset {
+            self.store.profiles[sel].keys.clear();
+            self.remap_key = None;
+            apply = true;
+        }
+        if apply {
+            self.activate(Cmd::Keys);
+        }
+        ui.label(RichText::new("Fn can't be remapped, so the Fn layer always keeps working.").small().color(Color32::GRAY));
+    }
+
+    fn game_tab(&mut self, ui: &mut egui::Ui) {
+        if self.bind_for != self.sel {
+            self.load_bind_text();
+        }
+        let mut auto = self.store.settings.auto_switch;
+        if ui.checkbox(&mut auto, "Switch profiles automatically when a linked game starts").changed() {
+            self.store.settings.auto_switch = auto;
+            self.save();
+            service::sync_with_settings(&self.store);
+            self.say(if auto { "Automatic switching on" } else { "Automatic switching off" }, false);
+        }
+        ui.label(RichText::new("A small background helper watches for games (it starts with your computer while this is on) and goes back to the \u{2605} active profile when the game closes.")
+            .small().color(Color32::GRAY));
+        if cfg!(windows) {
+            ui.label(RichText::new("Automatic switching currently works on Linux only.").color(WARN));
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        if self.sel == 0 {
+            ui.label("The default profile is used whenever no linked game is running. Select another profile to link it to a game.");
+            return;
+        }
+        ui.label(RichText::new(format!("Link \u{201c}{}\u{201d} to a game", self.profile().name)).strong());
+        ui.add_space(6.0);
+        let mut changed = false;
+        egui::Grid::new("bind").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("Program names");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.proc_text).hint_text("e.g. eldenring.exe, hl2_linux").desired_width(320.0));
+            changed |= r.lost_focus();
+            ui.end_row();
+            ui.label("Steam AppIDs");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.steam_text).hint_text("e.g. 1245620").desired_width(320.0));
+            changed |= r.lost_focus();
+            ui.end_row();
+        });
+        if ui.button("Save link").clicked() {
+            changed = true;
+        }
+        if changed {
+            let split = |s: &str| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+            let sel = self.sel;
+            self.store.profiles[sel].processes = split(&self.proc_text);
+            self.store.profiles[sel].steam_ids = split(&self.steam_text);
+            self.save();
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Program names are matched against running processes, including Windows .exe names under Proton. The Steam AppID is the number in the game's store page address.")
+            .small().color(Color32::GRAY));
+        ui.add_space(12.0);
+        match &self.running_game {
+            Some(g) => ui.label(format!("Running now: \u{201c}{}\u{201d}", g)),
+            None => ui.label(RichText::new("No linked game is running right now.").color(Color32::GRAY)),
+        };
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Dim when I stop typing").strong());
+        ui.add_space(4.0);
+        let mut idle = self.store.settings.idle.clone();
+        let mut changed = ui.checkbox(&mut idle.enabled, "Dim the lights after a break").changed();
+        ui.add_enabled_ui(idle.enabled, |ui| {
+            egui::Grid::new("idle").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("After");
+                egui::ComboBox::new("idle-minutes", "").selected_text(format!("{} minutes", idle.minutes))
+                    .show_ui(ui, |ui| {
+                        for m in [2u32, 3, 5, 10, 15, 30] {
+                            changed |= ui.selectable_value(&mut idle.minutes, m, format!("{} minutes", m)).changed();
+                        }
+                    });
+                ui.end_row();
+                ui.label("Dimmed brightness");
+                changed |= ui.add(egui::Slider::new(&mut idle.brightness, 0..=15)).drag_stopped();
+                ui.end_row();
+            });
+        });
+        if changed {
+            self.store.settings.idle = idle;
+            self.save();
+            service::sync_with_settings(&self.store);
+        }
+
+        ui.add_space(16.0);
+        ui.label(RichText::new("Tray icon").strong());
+        ui.add_space(4.0);
+        let mut tray = self.store.settings.tray;
+        if ui.checkbox(&mut tray, "Show an icon in the system tray while the helper runs")
+            .on_hover_text("Click it to open this window; right-click to switch profiles. On GNOME this needs the AppIndicator extension.")
+            .changed()
+        {
+            self.store.settings.tray = tray;
+            self.save();
+            service::sync_with_settings(&self.store);
+        }
+    }
+
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_events();
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.top_bar(ui);
+            ui.add_space(6.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.busy {
+                    ui.spinner();
+                }
+                let colour = if self.error { Color32::from_rgb(248, 113, 113) } else { Color32::GRAY };
+                ui.label(RichText::new(&self.message).color(colour));
+            });
+        });
+        egui::Panel::left("profiles").resizable(false).exact_size(210.0).show(ui, |ui| {
+            self.profiles_panel(ui);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&self.store.profiles[self.sel].name).heading());
+                ui.add_space(16.0);
+                for (tab, label) in [(Tab::Lighting, "Lighting"), (Tab::PerKey, "Per-key colours"), (Tab::Keys, "Keys"),
+                                     (Tab::Game, "Game"), (Tab::Settings, "Settings")] {
+                    ui.selectable_value(&mut self.tab, tab, label);
+                }
+            });
+            ui.separator();
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                Tab::Lighting => self.lighting_tab(ui),
+                Tab::PerKey => self.per_key_tab(ui),
+                Tab::Keys => self.keys_tab(ui),
+                Tab::Game => self.game_tab(ui),
+                Tab::Settings => self.settings_tab(ui),
+            });
+        });
+        let ctx = ui.ctx().clone();
+        self.dialogs(&ctx);
+        // keep the connection dot fresh even without input
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+pub fn run() -> i32 {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RK61 Keyboard")
+            .with_app_id("rk61-lighting")
+            .with_inner_size([980.0, 660.0])
+            .with_min_inner_size([780.0, 540.0]),
+        ..Default::default()
+    };
+    match eframe::run_native("RK61 Keyboard", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Couldn't open the window: {}", e);
+            1
+        }
+    }
+}
+
