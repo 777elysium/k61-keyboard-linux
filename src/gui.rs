@@ -488,7 +488,14 @@ impl App {
             }
             if note.is_some() {
                 // small marker in the corner: this key has a note
-                painter.circle_filled(r.right_top() + vec2(-5.0 * s.max(0.8), 5.0 * s.max(0.8)), 2.5 * s.max(0.8), NOTE);
+                // the dark ring keeps it visible on light or green key colours
+                let k_s = s.max(0.8);
+                painter.circle(
+                    r.right_top() + vec2(-5.0 * k_s, 5.0 * k_s),
+                    2.5 * k_s,
+                    NOTE,
+                    Stroke::new(1.25 * k_s, Color32::from_rgb(20, 22, 28)),
+                );
             }
             if resp.clicked() {
                 clicked = Some((k, false));
