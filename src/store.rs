@@ -410,3 +410,21 @@ fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    #[test]
+    fn notes_survive_save_and_load() {
+        let mut p = Profile::new("game");
+        p.notes.push(("Q".into(), "grenade".into()));
+        p.notes.push(("Nope".into(), "unknown key".into()));
+        p.notes.push(("E".into(), "x".repeat(60)));
+        let back = Profile::from_json(&p.to_json()).unwrap();
+        assert_eq!(back.note("Q"), Some("grenade"));
+        assert_eq!(back.note("Nope"), None); // unknown keys are dropped
+        assert_eq!(back.note("E").unwrap().chars().count(), NOTE_MAX);
+        assert!(back.keymap().is_empty() && back.per_key_leds().is_empty()); // notes never reach the keyboard
+    }
+}
