@@ -1,0 +1,392 @@
+//! Settings and per-game profiles on disk:
+//!   ~/.config/rk61-rgb/settings.json          (Windows: %APPDATA%\rk61-rgb\settings.json)
+//!   ~/.config/rk61-rgb/profiles/<name>.json   one file per profile, "default" first
+//! Profiles from the earlier versions (~/.config/rk61-lighting/profiles.json) are imported once.
+
+use crate::json::{self, Json};
+use crate::protocol::{self, Light};
+use std::path::PathBuf;
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+/// $XDG_CONFIG_HOME, or ~/.config (the same rule as `dirs::config_dir()` on Linux).
+pub fn xdg_config() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"))
+}
+
+pub fn config_dir() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("rk61-rgb")
+    } else {
+        xdg_config().join("rk61-rgb")
+    }
+}
+
+fn old_config_dir() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("RK61 Keyboard")
+    } else {
+        xdg_config().join("rk61-lighting")
+    }
+}
+
+pub fn parse_color(c: &str) -> Option<[u8; 3]> {
+    let h = c.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 3];
+    for i in 0..3 {
+        out[i] = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn color_hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+// ---------------------------------------------------------------- profile
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightSettings {
+    pub mode: String, // a built-in effect name, "custom" (per-key colours) or "off"
+    pub color: [u8; 3],
+    pub random: bool,
+    pub brightness: u8,
+    pub speed: u8,
+    pub direction: u8,
+}
+
+impl Default for LightSettings {
+    fn default() -> Self {
+        LightSettings { mode: "static".into(), color: [0x6c, 0x8c, 0xff], random: false,
+                        brightness: 15, speed: 10, direction: 0 }
+    }
+}
+
+impl LightSettings {
+    pub fn from_json(j: &Json) -> Self {
+        let d = LightSettings::default();
+        LightSettings {
+            mode: j.get("mode").and_then(|v| v.str()).filter(|m| protocol::mode_id(m).is_some())
+                .map(String::from).unwrap_or(d.mode),
+            color: j.get("color").and_then(|v| v.str()).and_then(parse_color).unwrap_or(d.color),
+            random: j.get("random").and_then(|v| v.boolean()).unwrap_or(false),
+            brightness: j.get("brightness").and_then(|v| v.int()).unwrap_or(15).clamp(0, 15) as u8,
+            speed: j.get("speed").and_then(|v| v.int()).unwrap_or(10).clamp(0, 15) as u8,
+            direction: j.get("direction").and_then(|v| v.int()).unwrap_or(0).clamp(0, 3) as u8,
+        }
+    }
+    pub fn to_json(&self) -> Json {
+        json::obj(vec![
+            ("mode", json::s(&self.mode)),
+            ("color", json::s(&color_hex(self.color))),
+            ("random", Json::Bool(self.random)),
+            ("brightness", json::n(self.brightness as i64)),
+            ("speed", json::n(self.speed as i64)),
+            ("direction", json::n(self.direction as i64)),
+        ])
+    }
+    pub fn to_light(&self) -> Light {
+        Light {
+            mode: protocol::mode_id(&self.mode).unwrap_or(1),
+            rgb: self.color,
+            random: self.random,
+            brightness: self.brightness,
+            speed: self.speed,
+            direction: self.direction,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub light: LightSettings,
+    /// Per-key colours (key id, colour), shown when light.mode == "custom".
+    pub per_key: Vec<(String, [u8; 3])>,
+    /// Key remaps (key id, target name).
+    pub keys: Vec<(String, String)>,
+    /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
+    pub processes: Vec<String>,
+    pub steam_ids: Vec<String>,
+}
+
+impl Profile {
+    pub fn new(name: &str) -> Profile {
+        Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
+                  processes: Vec::new(), steam_ids: Vec::new() }
+    }
+
+    pub fn is_bound(&self) -> bool {
+        !self.processes.is_empty() || !self.steam_ids.is_empty()
+    }
+
+    pub fn from_json(j: &Json) -> Option<Profile> {
+        let name = j.get("name").and_then(|v| v.str())?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let mut per_key = Vec::new();
+        for (id, c) in j.get("per_key").map(|v| v.obj()).unwrap_or(&[]) {
+            if let (Some(k), Some(rgb)) = (protocol::key_by_id(id), c.str().and_then(parse_color)) {
+                per_key.push((k.id.to_string(), rgb));
+            }
+        }
+        let names: Vec<String> = protocol::targets().into_iter().map(|t| t.0).collect();
+        let mut keys = Vec::new();
+        for (id, t) in j.get("keys").map(|v| v.obj()).unwrap_or(&[]) {
+            if let (Some(k), Some(t)) = (protocol::key_by_id(id), t.str()) {
+                if k.pos.is_some() && names.iter().any(|n| n == t) {
+                    keys.push((k.id.to_string(), t.to_string()));
+                }
+            }
+        }
+        let list = |key: &str| -> Vec<String> {
+            match j.get("bind").and_then(|b| b.get(key)) {
+                Some(Json::Arr(items)) => items.iter().filter_map(|v| match v {
+                    Json::Str(s) => Some(s.trim().to_string()),
+                    Json::Num(n) => Some(format!("{}", *n as i64)),
+                    _ => None,
+                }).filter(|s| !s.is_empty()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        Some(Profile {
+            name,
+            light: j.get("lighting").map(LightSettings::from_json).unwrap_or_default(),
+            per_key,
+            keys,
+            processes: list("process"),
+            steam_ids: list("steam_app_id"),
+        })
+    }
+
+    pub fn to_json(&self) -> Json {
+        let strs = |v: &[String]| Json::Arr(v.iter().map(|s| json::s(s)).collect());
+        json::obj(vec![
+            ("name", json::s(&self.name)),
+            ("lighting", self.light.to_json()),
+            ("per_key", Json::Obj(self.per_key.iter().map(|(k, c)| (k.clone(), json::s(&color_hex(*c)))).collect())),
+            ("keys", Json::Obj(self.keys.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
+            ("bind", json::obj(vec![("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids))])),
+        ])
+    }
+
+    /// (LED position, colour) for the device.
+    pub fn per_key_leds(&self) -> Vec<(u8, [u8; 3])> {
+        if self.light.mode != "custom" {
+            return Vec::new();
+        }
+        self.per_key.iter().filter_map(|(id, c)| protocol::key_by_id(id).map(|k| (k.led, *c))).collect()
+    }
+
+    /// (key-mapping position, record) for the device.
+    pub fn keymap(&self) -> Vec<(u8, [u8; 4])> {
+        self.keys.iter().filter_map(|(id, t)| {
+            let k = protocol::key_by_id(id)?;
+            Some((k.pos?, protocol::target_record(t)?))
+        }).collect()
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Idle {
+    pub enabled: bool,
+    pub minutes: u32,
+    pub brightness: u8,
+}
+
+impl Default for Idle {
+    fn default() -> Self {
+        Idle { enabled: false, minutes: 5, brightness: 2 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub active: String,
+    pub idle: Idle,
+    pub auto_switch: bool,
+    /// Show the helper's icon in the system tray (this alone keeps the helper running).
+    pub tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true }
+    }
+}
+
+impl Store {
+    /// The background helper is needed for idle dimming, automatic game switching and the tray icon.
+    pub fn wants_service(&self) -> bool {
+        self.settings.idle.enabled || self.settings.auto_switch || (self.settings.tray && cfg!(target_os = "linux"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Store {
+    pub settings: Settings,
+    pub profiles: Vec<Profile>, // "default" is always first
+}
+
+fn file_name(profile: &str) -> String {
+    let s: String = profile.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect();
+    if s.is_empty() { "profile".into() } else { s }
+}
+
+impl Store {
+    pub fn load() -> Store {
+        let dir = config_dir();
+        let mut settings = Settings::default();
+        if let Some(j) = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| json::parse(&t)) {
+            settings.active = j.get("active").and_then(|v| v.str()).unwrap_or("default").to_string();
+            if let Some(i) = j.get("idle") {
+                settings.idle = Idle {
+                    enabled: i.get("enabled").and_then(|v| v.boolean()).unwrap_or(false),
+                    minutes: i.get("minutes").and_then(|v| v.int()).unwrap_or(5).clamp(2, 120) as u32,
+                    brightness: i.get("brightness").and_then(|v| v.int()).unwrap_or(2).clamp(0, 15) as u8,
+                };
+            }
+            settings.auto_switch = j.get("auto_switch").and_then(|v| v.boolean()).unwrap_or(false);
+            settings.tray = j.get("tray").and_then(|v| v.boolean()).unwrap_or(true);
+        }
+        let mut profiles = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join("profiles")) {
+            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false)).collect();
+            files.sort();
+            for f in files {
+                if let Some(p) = std::fs::read_to_string(&f).ok().and_then(|t| json::parse(&t)).and_then(|j| Profile::from_json(&j)) {
+                    if !profiles.iter().any(|q: &Profile| q.name.eq_ignore_ascii_case(&p.name)) {
+                        profiles.push(p);
+                    }
+                }
+            }
+        }
+        let mut store = Store { settings, profiles };
+        if store.profiles.is_empty() {
+            store.import_old();
+        }
+        store.normalise();
+        store
+    }
+
+    /// Import profiles saved by the earlier versions of the app.
+    fn import_old(&mut self) {
+        let Some(j) = std::fs::read_to_string(old_config_dir().join("profiles.json")).ok().and_then(|t| json::parse(&t)) else { return };
+        let mut first = true;
+        for (name, p) in j.get("profiles").map(|v| v.obj()).unwrap_or(&[]) {
+            let mut prof = Profile::new(if first { "default" } else { name });
+            if !first {
+                prof.name = name.clone();
+            }
+            prof.light = p.get("light").map(LightSettings::from_json).unwrap_or_default();
+            for (code, t) in p.get("keys").map(|v| v.obj()).unwrap_or(&[]) {
+                if let (Ok(c), Some(t)) = (code.parse::<u8>(), t.str()) {
+                    if let Some(k) = protocol::key_by_code(c) {
+                        prof.keys.push((k.id.to_string(), t.to_string()));
+                    }
+                }
+            }
+            if first && name != "Default" && name != "default" {
+                // keep the user's first profile as "default", and its old name too
+                let mut copy = prof.clone();
+                copy.name = name.clone();
+                self.profiles.push(prof);
+                self.profiles.push(copy);
+            } else {
+                self.profiles.push(prof);
+            }
+            first = false;
+        }
+        if let Some(a) = j.get("active").and_then(|v| v.str()) {
+            self.settings.active = if a.eq_ignore_ascii_case("default") { "default".into() } else { a.to_string() };
+        }
+        if let Some(i) = j.get("idle") {
+            self.settings.idle.enabled = i.get("enabled").and_then(|v| v.boolean()).unwrap_or(false);
+            self.settings.idle.minutes = i.get("minutes").and_then(|v| v.int()).unwrap_or(5).clamp(2, 120) as u32;
+            self.settings.idle.brightness = i.get("brightness").and_then(|v| v.int()).unwrap_or(2).clamp(0, 15) as u8;
+        }
+    }
+
+    /// "default" exists and comes first, and the active profile exists.
+    fn normalise(&mut self) {
+        match self.profiles.iter().position(|p| p.name.eq_ignore_ascii_case("default")) {
+            Some(0) => {}
+            Some(i) => {
+                let p = self.profiles.remove(i);
+                self.profiles.insert(0, p);
+            }
+            None => self.profiles.insert(0, Profile::new("default")),
+        }
+        if !self.has(&self.settings.active.clone()) {
+            self.settings.active = self.profiles[0].name.clone();
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = config_dir();
+        let pdir = dir.join("profiles");
+        std::fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
+        let s = &self.settings;
+        let settings = json::obj(vec![
+            ("active", json::s(&s.active)),
+            ("idle", json::obj(vec![("enabled", Json::Bool(s.idle.enabled)), ("minutes", json::n(s.idle.minutes as i64)),
+                                    ("brightness", json::n(s.idle.brightness as i64))])),
+            ("auto_switch", Json::Bool(s.auto_switch)),
+            ("tray", Json::Bool(s.tray)),
+        ]);
+        write_atomic(&dir.join("settings.json"), &settings.to_string())?;
+        let mut keep = Vec::new();
+        for p in &self.profiles {
+            let f = pdir.join(format!("{}.json", file_name(&p.name)));
+            write_atomic(&f, &p.to_json().to_string())?;
+            keep.push(f);
+        }
+        // remove files of deleted or renamed profiles
+        if let Ok(entries) = std::fs::read_dir(&pdir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "json").unwrap_or(false) && !keep.contains(&p) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn active(&self) -> &Profile {
+        self.get(&self.settings.active).unwrap_or(&self.profiles[0])
+    }
+
+    /// Profile names must be unique, non-empty and give unique file names.
+    pub fn name_ok(&self, name: &str, except: Option<&str>) -> bool {
+        let n = name.trim();
+        !n.is_empty() && n.chars().count() <= 40
+            && !self.profiles.iter().any(|p| {
+                Some(p.name.as_str()) != except && (p.name.eq_ignore_ascii_case(n) || file_name(&p.name) == file_name(n))
+            })
+    }
+}
+
+fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}

@@ -1,0 +1,18 @@
+//! RK61 Keyboard core: protocol, device access, profiles, game detection and the background
+//! helper. The egui window lives in the binary (src/gui.rs).
+
+pub mod cli;
+#[cfg(unix)]
+pub mod dbus;
+pub mod device;
+pub mod games;
+pub mod json;
+pub mod layer;
+pub mod perm;
+pub mod presets;
+pub mod protocol;
+pub mod service;
+pub mod store;
+#[cfg(target_os = "linux")]
+pub mod tray;
+pub mod worker;
