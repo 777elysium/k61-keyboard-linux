@@ -103,6 +103,9 @@ impl LightSettings {
     }
 }
 
+/// Longest key note, in characters.
+pub const NOTE_MAX: usize = 40;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -111,6 +114,8 @@ pub struct Profile {
     pub per_key: Vec<(String, [u8; 3])>,
     /// Key remaps (key id, target name).
     pub keys: Vec<(String, String)>,
+    /// Notes shown on keys in the app, e.g. "grenade" (key id, text). Never sent to the keyboard.
+    pub notes: Vec<(String, String)>,
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
@@ -119,7 +124,7 @@ pub struct Profile {
 impl Profile {
     pub fn new(name: &str) -> Profile {
         Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
-                  processes: Vec::new(), steam_ids: Vec::new() }
+                  notes: Vec::new(), processes: Vec::new(), steam_ids: Vec::new() }
     }
 
     pub fn is_bound(&self) -> bool {
@@ -146,6 +151,15 @@ impl Profile {
                 }
             }
         }
+        let mut notes = Vec::new();
+        for (id, t) in j.get("notes").map(|v| v.obj()).unwrap_or(&[]) {
+            if let (Some(k), Some(t)) = (protocol::key_by_id(id), t.str()) {
+                let t: String = t.trim().chars().take(NOTE_MAX).collect();
+                if !t.is_empty() {
+                    notes.push((k.id.to_string(), t));
+                }
+            }
+        }
         let list = |key: &str| -> Vec<String> {
             match j.get("bind").and_then(|b| b.get(key)) {
                 Some(Json::Arr(items)) => items.iter().filter_map(|v| match v {
@@ -161,6 +175,7 @@ impl Profile {
             light: j.get("lighting").map(LightSettings::from_json).unwrap_or_default(),
             per_key,
             keys,
+            notes,
             processes: list("process"),
             steam_ids: list("steam_app_id"),
         })
@@ -173,8 +188,13 @@ impl Profile {
             ("lighting", self.light.to_json()),
             ("per_key", Json::Obj(self.per_key.iter().map(|(k, c)| (k.clone(), json::s(&color_hex(*c)))).collect())),
             ("keys", Json::Obj(self.keys.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
+            ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("bind", json::obj(vec![("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids))])),
         ])
+    }
+
+    pub fn note(&self, id: &str) -> Option<&str> {
+        self.notes.iter().find(|(k, _)| k == id).map(|(_, t)| t.as_str())
     }
 
     /// (LED position, colour) for the device.

@@ -6,7 +6,7 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense, S
 use rk61::device::Status;
 use rk61::protocol::{self, Key, MODES};
 use rk61::presets::{self, Highlights, Orientation, Rgb};
-use rk61::store::{Profile, Store};
+use rk61::store::{Profile, Store, NOTE_MAX};
 use rk61::worker::{self, Cmd, Event, Worker};
 use rk61::layer::{self, TopRow};
 use rk61::{games, service};
@@ -16,6 +16,7 @@ use std::time::Duration;
 const ACCENT: Color32 = Color32::from_rgb(108, 140, 255);
 const KEY_BG: Color32 = Color32::from_rgb(42, 46, 56);
 const WARN: Color32 = Color32::from_rgb(255, 195, 113);
+const NOTE: Color32 = Color32::from_rgb(120, 220, 160);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -48,6 +49,7 @@ struct App {
     dialog: Dialog,
     paint: [u8; 3],
     remap_key: Option<&'static str>,
+    note_text: String,
     proc_text: String,
     steam_text: String,
     bind_for: usize,
@@ -108,6 +110,7 @@ impl App {
             dialog: Dialog::None,
             paint: [255, 60, 60],
             remap_key: None,
+            note_text: String::new(),
             proc_text: String::new(),
             steam_text: String::new(),
             bind_for: usize::MAX,
@@ -451,7 +454,8 @@ impl App {
     }
 
     /// Draws the RK61 and returns the key that was clicked (and whether it was a right-click).
-    fn keyboard(ui: &mut egui::Ui, look: impl Fn(&Key) -> (Color32, Option<String>, bool)) -> Option<(&'static Key, bool)> {
+    /// `look` gives each key's colour, a second line, whether it's selected, and its note.
+    fn keyboard(ui: &mut egui::Ui, look: impl Fn(&Key) -> (Color32, Option<String>, bool, Option<String>)) -> Option<(&'static Key, bool)> {
         let width = ui.available_width().clamp(420.0, 860.0);
         let s = width / 632.0;
         let (area, _) = ui.allocate_exact_size(vec2(632.0 * s, 210.0 * s), Sense::hover());
@@ -459,7 +463,7 @@ impl App {
         for k in protocol::LAYOUT.iter() {
             let r = Rect::from_min_size(area.min + vec2(k.x as f32 * s, k.y as f32 * s), vec2(k.w as f32 * s, k.h as f32 * s)).shrink(1.0);
             let resp = ui.interact(r, ui.scope_id().with(k.id), Sense::click());
-            let (bg, sub, selected) = look(k);
+            let (bg, sub, selected, note) = look(k);
             let stroke = if selected {
                 Stroke::new(2.0_f32, ACCENT)
             } else if resp.hovered() {
@@ -482,10 +486,17 @@ impl App {
                     painter.text(r.center(), Align2::CENTER_CENTER, k.label, FontId::proportional(size), fg);
                 }
             }
+            if note.is_some() {
+                // small marker in the corner: this key has a note
+                painter.circle_filled(r.right_top() + vec2(-5.0 * s.max(0.8), 5.0 * s.max(0.8)), 2.5 * s.max(0.8), NOTE);
+            }
             if resp.clicked() {
                 clicked = Some((k, false));
             } else if resp.secondary_clicked() {
                 clicked = Some((k, true));
+            }
+            if let Some(n) = note {
+                resp.on_hover_text(n);
             }
         }
         clicked
@@ -501,9 +512,11 @@ impl App {
         ui.add_space(8.0);
         let sel = self.sel;
         let colours = self.store.profiles[sel].per_key.clone();
+        let notes = self.store.profiles[sel].notes.clone();
         let hit = Self::keyboard(ui, |k| {
             let c = colours.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
-            (c.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(KEY_BG), None, false)
+            let note = notes.iter().find(|(id, _)| id == k.id).map(|(_, t)| t.clone());
+            (c.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(KEY_BG), None, false, note)
         });
         if let Some((k, right)) = hit {
             let pk = &mut self.store.profiles[sel].per_key;
@@ -629,23 +642,47 @@ impl App {
     }
 
     fn keys_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Click a key to choose what it does.").color(Color32::GRAY));
+        ui.label(RichText::new("Click a key to choose what it does, or to give it a note.").color(Color32::GRAY));
         ui.add_space(8.0);
         let sel = self.sel;
         let keys = self.store.profiles[sel].keys.clone();
+        let notes = self.store.profiles[sel].notes.clone();
         let current = self.remap_key;
         let hit = Self::keyboard(ui, |k| {
             let t = keys.iter().find(|(id, _)| id == k.id).map(|(_, t)| format!("\u{2192} {}", t));
             let bg = if k.pos.is_none() { Color32::from_gray(30) } else { KEY_BG };
-            (bg, t, current == Some(k.id))
+            let note = notes.iter().find(|(id, _)| id == k.id).map(|(_, t)| t.clone());
+            (bg, t, current == Some(k.id), note)
         });
         if let Some((k, _)) = hit {
-            if k.pos.is_some() {
-                self.remap_key = Some(k.id);
-            }
+            self.remap_key = Some(k.id);
+            self.note_text = self.store.profiles[sel].note(k.id).unwrap_or_default().to_string();
         }
         ui.add_space(10.0);
         if let Some(id) = self.remap_key {
+            let label = protocol::key_by_id(id).map(|k| k.label).unwrap_or(id);
+            let remappable = protocol::key_by_id(id).map(|k| k.pos.is_some()).unwrap_or(false);
+            ui.horizontal(|ui| {
+                ui.label(format!("Note on {}:", label));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.note_text).char_limit(NOTE_MAX)
+                    .hint_text("e.g. grenade, push to talk").desired_width(220.0));
+                if r.changed() {
+                    let text = self.note_text.trim().to_string();
+                    let ns = &mut self.store.profiles[sel].notes;
+                    ns.retain(|(k, _)| k != id);
+                    if !text.is_empty() {
+                        ns.push((id.to_string(), text));
+                    }
+                    self.save();
+                }
+                ui.label(RichText::new("Only shown here, not sent to the keyboard.").small().color(Color32::GRAY));
+            });
+            ui.add_space(4.0);
+            if !remappable {
+                ui.label(RichText::new(format!("{} can't be remapped.", label)).color(Color32::GRAY));
+            }
+        }
+        if let Some(id) = self.remap_key.filter(|id| protocol::key_by_id(id).map(|k| k.pos.is_some()).unwrap_or(false)) {
             let label = protocol::key_by_id(id).map(|k| k.label).unwrap_or(id);
             let now = self.store.profiles[sel].keys.iter().find(|(k, _)| k == id).map(|(_, t)| t.clone());
             let mut choice = now.clone().unwrap_or_default();

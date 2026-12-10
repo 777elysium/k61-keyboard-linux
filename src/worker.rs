@@ -4,6 +4,46 @@
 use crate::device::{self, Keyboard, Status};
 use crate::store::Profile;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+
+/// Merge commands that piled up while the keyboard was busy, so only the newest state is
+/// written once (fewer flash writes). Grant always runs; the rest collapse into one write.
+fn coalesce(first: Cmd, rx: &Receiver<Cmd>) -> Vec<Cmd> {
+    let mut grant = false;
+    let (mut light, mut keys) = (false, false);
+    let mut latest: Option<Profile> = None;
+    let mut take = |c: Cmd| match c {
+        Cmd::Grant => grant = true,
+        Cmd::Apply(p) => {
+            light = true;
+            keys = true;
+            latest = Some(p);
+        }
+        Cmd::Lighting(p) => {
+            light = true;
+            latest = Some(p);
+        }
+        Cmd::Keys(p) => {
+            keys = true;
+            latest = Some(p);
+        }
+    };
+    take(first);
+    while let Ok(c) = rx.try_recv() {
+        take(c);
+    }
+    let mut out = Vec::new();
+    if grant {
+        out.push(Cmd::Grant);
+    }
+    if let Some(p) = latest {
+        out.push(match (light, keys) {
+            (true, true) => Cmd::Apply(p),
+            (true, false) => Cmd::Lighting(p),
+            _ => Cmd::Keys(p),
+        });
+    }
+    out
+}
 use std::time::Duration;
 
 pub enum Cmd {
@@ -63,7 +103,17 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Worker {
         notify();
         loop {
             let ev = match cmd_rx.recv_timeout(Duration::from_millis(2500)) {
-                Ok(cmd) => run(cmd),
+                Ok(cmd) => {
+                    let mut cmds = coalesce(cmd, &cmd_rx);
+                    let last = cmds.pop().unwrap(); // coalesce always returns at least one
+                    for c in cmds {
+                        let ev = run(c);
+                        if ev_tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    run(last)
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     let s = device::status();
                     if last == Some(s) {
@@ -85,4 +135,22 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Worker {
         }
     });
     Worker { tx: cmd_tx, rx: ev_rx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_writes_collapse() {
+        let (tx, rx) = mpsc::channel();
+        let p = |n: &str| Profile::new(n);
+        tx.send(Cmd::Keys(p("b"))).unwrap();
+        tx.send(Cmd::Lighting(p("c"))).unwrap();
+        let out = coalesce(Cmd::Lighting(p("a")), &rx);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], Cmd::Apply(x) if x.name == "c"));
+        let out = coalesce(Cmd::Grant, &rx);
+        assert!(matches!(out.as_slice(), [Cmd::Grant]));
+    }
 }
