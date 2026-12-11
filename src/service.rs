@@ -44,8 +44,11 @@ enum TrayEvent {
     Quit,
 }
 
-/// Open the app window (from the tray).
+/// Open the app window (from the tray): bring the open one forward, or start it.
 fn open_app() {
+    if tell_window("show") {
+        return;
+    }
     if let Some(exe) = self_command() {
         let mut cmd = std::process::Command::new(exe);
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -136,6 +139,25 @@ fn is_old_helper(args: &[String]) -> bool {
     let named = exe == "rk61-keyboard" || exe == "kludgekit" || exe.ends_with(".appimage")
         && (exe.contains("rk61") || exe.contains("kludgekit"));
     named && args.get(1).map(|a| a == "service").unwrap_or(false)
+}
+
+/// The app window holds this localhost port while open, so there's only ever one window: a second
+/// launch asks the first to come forward ("show") and exits; the tray's Quit closes it ("quit").
+pub const WINDOW_PORT: u16 = 47662;
+
+/// Claim the window's port (None if a window already has it).
+pub fn window_listen() -> Option<TcpListener> {
+    TcpListener::bind(("127.0.0.1", WINDOW_PORT)).ok()
+}
+
+/// Send "show" or "quit" to the open window. False if there's no window.
+pub fn tell_window(cmd: &str) -> bool {
+    use std::io::Write;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], WINDOW_PORT));
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        Ok(mut s) => writeln!(s, "{}", cmd).is_ok(),
+        Err(_) => false,
+    }
 }
 
 pub fn is_running() -> bool {
@@ -441,6 +463,7 @@ pub fn run() -> i32 {
             focused = f;
         }
         if todo.quit {
+            tell_window("quit"); // Quit in the tray closes all of KludgeKit, the window too
             return 0;
         }
         if todo.open {

@@ -319,7 +319,7 @@ fn item(st: &Status, id: i32) -> Vec<(&'static str, Val)> {
         ID_SEP1 | ID_SEP2 => vec![("type", s("separator"))],
         ID_PROFILES => vec![("label", s("Profile")), ("children-display", s("submenu"))],
         ID_STATE => vec![("label", label(&state_line(st).unwrap_or_default())), ("enabled", Val::Bool(false))],
-        ID_QUIT => vec![("label", s("Quit helper"))],
+        ID_QUIT => vec![("label", s("Quit KludgeKit"))],
         id if id >= ID_PROFILE0 => {
             let name = st.profiles.get((id - ID_PROFILE0) as usize).cloned().unwrap_or_default();
             vec![("label", label(&name)), ("toggle-type", s("radio")),

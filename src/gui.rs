@@ -78,6 +78,8 @@ struct App {
     written_read: std::time::Instant,
     /// What the helper reports about focus switching, re-read every second.
     focus_status: (String, Vec<kludgekit::focus::Seen>),
+    /// "show" / "quit" from a second launch or the tray.
+    commands: Option<Receiver<String>>,
     focus_read: std::time::Instant,
     note_text: String,
     macro_slot: u8,
@@ -148,6 +150,7 @@ impl App {
             written: (None, None),
             written_read: std::time::Instant::now() - Duration::from_secs(10),
             focus_status: (String::new(), Vec::new()),
+            commands: None,
             focus_read: std::time::Instant::now() - Duration::from_secs(10),
             note_text: String::new(),
             macro_slot: 1,
@@ -1347,6 +1350,21 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        let cmds: Vec<String> = self.commands.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for c in cmds {
+            let ctx = ui.ctx();
+            match c.as_str() {
+                "show" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    // Wayland may refuse to raise a window by itself; this at least flags it.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                }
+                "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                _ => {}
+            }
+        }
         if self.recording.is_some() {
             let events = ui.ctx().input(|i| i.events.clone());
             self.record(&events);
@@ -1399,6 +1417,35 @@ impl eframe::App for App {
 }
 
 pub fn run() -> i32 {
+    // One window only: if KludgeKit is already open, bring it forward instead.
+    let Some(listener) = service::window_listen() else {
+        if service::tell_window("show") {
+            return 0;
+        }
+        eprintln!("Another program is using KludgeKit's window port {}; opening anyway.", service::WINDOW_PORT);
+        return run_window(None);
+    };
+    run_window(Some(listener))
+}
+
+/// Commands from other KludgeKit processes ("show", "quit"), read on their own thread.
+fn listen_for_commands(listener: std::net::TcpListener, ctx: egui::Context) -> Receiver<String> {
+    use std::io::{BufRead, BufReader};
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut line = String::new();
+            if BufReader::new(conn).read_line(&mut line).is_ok() && tx.send(line.trim().to_string()).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+fn run_window(listener: Option<std::net::TcpListener>) -> i32 {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("KludgeKit")
@@ -1407,7 +1454,11 @@ pub fn run() -> i32 {
             .with_min_inner_size([780.0, 540.0]),
         ..Default::default()
     };
-    match eframe::run_native("KludgeKit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    match eframe::run_native("KludgeKit", options, Box::new(move |cc| {
+        let mut app = App::new(cc);
+        app.commands = listener.map(|l| listen_for_commands(l, cc.egui_ctx.clone()));
+        Ok(Box::new(app))
+    })) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Couldn't open the window: {}", e);

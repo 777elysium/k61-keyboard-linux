@@ -156,7 +156,10 @@ sent to the RK61), and `sh build-appimage.sh` builds the AppImage.
   dimming and the tray icon. It only starts writing at login once you've applied something from
   KludgeKit, so a fresh install never changes lighting you haven't chosen. Desktops without XDG
   autostart (i3, sway, Hyprland): add `exec kludgekit service` to your config.
-- The tray icon: click to open the app, right-click to switch profiles. On GNOME it needs the
+- The tray icon: click to open the app, right-click to switch profiles or **Quit KludgeKit**, which
+  closes the window and stops the helper (it starts again at your next login). Closing just the
+  window keeps the helper running. Opening KludgeKit while it's open brings the open window
+  forward instead of starting another one. On GNOME it needs the
   AppIndicator extension (already included on Bazzite).
 - Settings and profiles live in `~/.config/kludgekit/` (profiles are plain JSON in `profiles/`).
 - Every lighting change is saved in the keyboard's memory, so the app avoids rapid writes: only on
