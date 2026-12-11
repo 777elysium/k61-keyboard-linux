@@ -111,6 +111,9 @@ fn key_code(name: &str) -> Option<u16> {
 
 fn parse_combo(s: &str) -> Result<Step, String> {
     let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("\"{}\" has an empty part: write combinations like ctrl+shift+t", s));
+    }
     let (main, mods) = parts.split_last().ok_or("empty key combination")?;
     let mut m = Vec::new();
     for p in mods {
@@ -122,7 +125,7 @@ fn parse_combo(s: &str) -> Result<Step, String> {
     }
     let code = MODS.iter().find(|(n, _)| n.eq_ignore_ascii_case(main)).map(|(_, c)| *c)
         .or_else(|| key_code(main))
-        .ok_or_else(|| format!("unknown key \"{}\"", main))?;
+        .ok_or_else(|| format!("unknown key \"{}\" (see Script help for key names)", main))?;
     Ok(Step::Combo(m, code))
 }
 
@@ -154,8 +157,12 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 }
             }
             "wait" => {
-                let ms: u32 = rest.trim().trim_end_matches("ms").parse()
-                    .map_err(|_| at("wait needs a number of milliseconds".into()))?;
+                let arg = rest.trim();
+                let ms: u32 = arg.trim_end_matches("ms").trim().parse().map_err(|_| at(if arg.is_empty() {
+                    "wait needs a number of milliseconds, e.g. wait 200".to_string()
+                } else {
+                    format!("wait needs a whole number of milliseconds from 0 to {}, not \"{}\"", MAX_WAIT, arg)
+                }))?;
                 if ms > MAX_WAIT {
                     return Err(at(format!("waits are limited to {} ms", MAX_WAIT)));
                 }

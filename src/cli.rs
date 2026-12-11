@@ -382,6 +382,9 @@ fn colors_cmd(words: &[String], flags: &std::collections::HashMap<String, String
             for u in &unknown {
                 eprintln!("Not on this keyboard, skipped: {}", u);
             }
+            if colours.is_empty() {
+                return fail(store::import_message(0, &unknown).0); // nothing changed, nothing cleared
+            }
             let p = st.profiles.iter_mut().find(|p| p.name == active).unwrap();
             if flags.contains_key("replace") {
                 p.per_key.clear();

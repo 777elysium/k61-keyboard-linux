@@ -866,7 +866,7 @@ impl App {
                     match kstore::parse_color_map(&self.map_text) {
                         Ok((colours, unknown)) => {
                             let pk = &mut self.store.profiles[sel].per_key;
-                            if self.map_clear_others {
+                            if self.map_clear_others && !colours.is_empty() { // never wipe for an empty map
                                 pk.clear();
                             }
                             for (id, c) in &colours {
@@ -874,12 +874,8 @@ impl App {
                                 pk.push((id.clone(), *c));
                             }
                             self.save();
-                            let mut msg = format!("Imported {} key colour{} into the preview. Press \u{201c}Apply per-key colours\u{201d} to send them.",
-                                                  colours.len(), if colours.len() == 1 { "" } else { "s" });
-                            if !unknown.is_empty() {
-                                msg = format!("{} Not on this keyboard: {}.", msg, unknown.join(", "));
-                            }
-                            self.say(msg, !unknown.is_empty() && colours.is_empty());
+                            let (msg, error) = kstore::import_message(colours.len(), &unknown);
+                            self.say(msg, error);
                         }
                         Err(e) => self.say(e, true),
                     }

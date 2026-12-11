@@ -171,6 +171,18 @@ pub struct Macro {
     pub script: String,
 }
 
+/// What to tell the user after importing a colour map; `None` when nothing was imported at all
+/// (then the message is an error).
+pub fn import_message(imported: usize, unknown: &[String]) -> (String, bool) {
+    let not_keys = if unknown.is_empty() { String::new() } else { format!(" Not keys on this keyboard: {}.", unknown.join(", ")) };
+    match imported {
+        0 if unknown.is_empty() => ("The colour map is empty: nothing to import.".into(), true),
+        0 => (format!("Nothing imported.{}", not_keys), true),
+        n => (format!("Imported {} key colour{} into the preview. Press \u{201c}Apply per-key colours\u{201d} to send them.{}",
+                      n, if n == 1 { "" } else { "s" }, not_keys), false),
+    }
+}
+
 /// Parse a pasted colour map: `{"Esc": "#ff0000", "Q": "00ff88", "Space": [0, 128, 255]}`, or a
 /// whole profile file (its "per_key" is used). Keys match by id or by keycap label. Returns the
 /// colours and any names that aren't keys on this keyboard.

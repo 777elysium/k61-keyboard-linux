@@ -108,8 +108,12 @@ fn write_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Deepest nesting accepted. Profiles, layouts and colour maps need 3 or 4 levels; the limit stops
+/// a pasted "[[[[..." from overflowing the stack.
+const MAX_DEPTH: usize = 64;
+
 pub fn parse(text: &str) -> Option<Json> {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
+    let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
     let v = p.value()?;
     p.ws();
     if p.i == p.s.len() {
@@ -122,6 +126,7 @@ pub fn parse(text: &str) -> Option<Json> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -139,6 +144,12 @@ impl<'a> Parser<'a> {
         }
     }
     fn value(&mut self) -> Option<Json> {
+        self.depth += 1;
+        let v = if self.depth > MAX_DEPTH { None } else { self.value_inner() };
+        self.depth -= 1;
+        v
+    }
+    fn value_inner(&mut self) -> Option<Json> {
         self.ws();
         match *self.s.get(self.i)? {
             b'{' => {
