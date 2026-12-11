@@ -18,6 +18,7 @@ Usage:
   kludgekit keys caps=esc ...        remap keys in the active profile ('disabled' turns a key off,
                                      'macro1'..'macro7' plays a macro)
   kludgekit keys reset               every key back to normal (also clears key notes)
+  kludgekit reactive on|off [--color RRGGBB] [--fade MS]   flash pressed keys (active profile)
   kludgekit macro list               macros in the active profile
   kludgekit macro show N             print macro N's script
   kludgekit macro set N [--name NAME] [--file FILE] [--mode once|hold|toggle] [--repeat MS]
@@ -233,6 +234,38 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             0
         }
         "macro" | "macros" => macro_cmd(words, flags),
+        "reactive" => {
+            let mut st = Store::load();
+            let active = st.settings.active.clone();
+            let p = st.profiles.iter_mut().find(|p| p.name == active).unwrap();
+            match words.get(1).map(|s| s.as_str()) {
+                Some("on") => p.reactive.enabled = true,
+                Some("off") => p.reactive.enabled = false,
+                None => {}
+                Some(other) => return fail(format!("'reactive {}': use on or off", other)),
+            }
+            if let Some(c) = flags.get("color") {
+                match store::parse_color(c) {
+                    Some(c) => p.reactive.color = c,
+                    None => return fail(format!("--color: \"{}\" isn't a colour like ffd700", c)),
+                }
+            }
+            if let Some(f) = flags.get("fade") {
+                match f.trim_end_matches("ms").parse::<u32>() {
+                    Ok(v) if (crate::reactive::FADE_MIN_MS..=crate::reactive::FADE_MAX_MS).contains(&v) => p.reactive.fade_ms = v,
+                    _ => return fail(format!("--fade must be {}-{} ms", crate::reactive::FADE_MIN_MS, crate::reactive::FADE_MAX_MS)),
+                }
+            }
+            let r = p.reactive.clone();
+            let mode_ok = crate::reactive::supported_mode(&p.light.mode);
+            if let Err(e) = st.save() {
+                return fail(e);
+            }
+            println!("Reactive keys in \"{}\": {} (flash {}, fade {} ms){}", active, if r.enabled { "on" } else { "off" },
+                     store::color_hex(r.color), r.fade_ms,
+                     if r.enabled && !mode_ok { ". Note: only works with static, custom (per-key) or off lighting." } else { "" });
+            0
+        }
         "frame-test" => {
             // One per-key colour frame (section 0x20), the kind RK's software streams for animated
             // lighting. Reactive key effects need many of these a second, which is only safe if a

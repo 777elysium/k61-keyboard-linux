@@ -247,6 +247,8 @@ pub struct Profile {
     pub notes: Vec<(String, String)>,
     /// Software macros by slot (1–7); a key set to "Macro N" plays slot N. See macros.rs.
     pub macros: Vec<Macro>,
+    /// Pressed keys flash a colour and fade back (run by the helper; see reactive.rs).
+    pub reactive: crate::reactive::Settings,
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
@@ -255,7 +257,7 @@ pub struct Profile {
 impl Profile {
     pub fn new(name: &str) -> Profile {
         Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
-                  notes: Vec::new(), macros: Vec::new(), processes: Vec::new(), steam_ids: Vec::new() }
+                  notes: Vec::new(), macros: Vec::new(), reactive: Default::default(), processes: Vec::new(), steam_ids: Vec::new() }
     }
 
     pub fn is_bound(&self) -> bool {
@@ -324,6 +326,18 @@ impl Profile {
             keys,
             notes,
             macros,
+            reactive: {
+                let d = crate::reactive::Settings::default();
+                match j.get("reactive") {
+                    Some(r) => crate::reactive::Settings {
+                        enabled: r.get("enabled").and_then(|v| v.boolean()).unwrap_or(false),
+                        color: r.get("color").and_then(|v| v.str()).and_then(parse_color).unwrap_or(d.color),
+                        fade_ms: r.get("fade_ms").and_then(|v| v.int()).unwrap_or(d.fade_ms as i64)
+                            .clamp(crate::reactive::FADE_MIN_MS as i64, crate::reactive::FADE_MAX_MS as i64) as u32,
+                    },
+                    None => d,
+                }
+            },
             processes: list("process"),
             steam_ids: list("steam_app_id"),
         })
@@ -337,6 +351,10 @@ impl Profile {
             ("per_key", Json::Obj(self.per_key.iter().map(|(k, c)| (k.clone(), json::s(&color_hex(*c)))).collect())),
             ("keys", Json::Obj(self.keys.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
+            ("reactive", json::obj(vec![
+                ("enabled", Json::Bool(self.reactive.enabled)), ("color", json::s(&color_hex(self.reactive.color))),
+                ("fade_ms", Json::Num(self.reactive.fade_ms as f64)),
+            ])),
             ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
                 ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
                 ("mode", json::s(m.mode.id())), ("repeat_ms", Json::Num(m.repeat_ms as f64)),
@@ -775,5 +793,23 @@ mod fingerprint_tests {
         assert_eq!(p.hardware_fingerprints().1, base.1);
         p.keys.push(("Caps".into(), "Macro 1".into()));
         assert_ne!(p.hardware_fingerprints().1, base.1);
+    }
+}
+
+#[cfg(test)]
+mod reactive_settings_tests {
+    use super::*;
+
+    #[test]
+    fn reactive_settings_round_trip_and_clamp() {
+        let mut p = Profile::new("x");
+        p.reactive = crate::reactive::Settings { enabled: true, color: [1, 2, 3], fade_ms: 99_999 };
+        let back = Profile::from_json(&p.to_json()).unwrap();
+        assert!(back.reactive.enabled);
+        assert_eq!(back.reactive.color, [1, 2, 3]);
+        assert_eq!(back.reactive.fade_ms, crate::reactive::FADE_MAX_MS);
+        let old = Profile::from_json(&crate::json::parse(r#"{"name":"old"}"#).unwrap()).unwrap();
+        assert_eq!(old.reactive, crate::reactive::Settings::default()); // older files: off
+        assert_eq!(back.hardware_fingerprints(), Profile::from_json(&Profile::new("x").to_json()).unwrap().hardware_fingerprints());
     }
 }

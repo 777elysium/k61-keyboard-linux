@@ -74,6 +74,15 @@ unplugged halfway.
 
 From the command line or a desktop shortcut: `kludgekit macro play 1`.
 
+## Reactive keys
+
+On the **Lighting** tab, turn on **Flash keys when I press them**: pressed keys light up in a
+colour you pick, stay lit while held, and fade back to their own colour (50–3000 ms). It works
+with Static, Per-key colours and Off (keys light up out of darkness); the other effects are
+animated inside the keyboard and frames would hide them. It runs in the helper, which streams
+per-key frames to the keyboard only while something is fading; frames aren't stored in the
+keyboard's memory. Command line: `kludgekit reactive on --color ffd700 --fade 400`.
+
 ## Game profiles
 
 Bind a profile to a game on the **Game** tab (program names like `PathOfExile.exe`, `soh.exe` or
@@ -149,10 +158,8 @@ sent to the RK61), and `sh build-appimage.sh` builds the AppImage.
 - The app never sends firmware commands. Keys acting up? **Keys → Reset all keys**. Full factory
   reset: hold Fn + Space for 3 seconds.
 - Command line: `kludgekit --help`.
-- Fn-layer remapping and reactive (per-keypress) lighting aren't possible yet: the keyboard
-  handles Fn internally, and its Fn-layer and animation formats aren't known. `kludgekit
-  frame-test` sends a single per-key frame to find out whether frames are stored in the
-  keyboard's memory, which decides whether reactive lighting can be done safely.
+- Fn-layer remapping isn't possible yet: the keyboard handles Fn internally and its Fn-layer
+  format isn't known.
 
 ## License
 

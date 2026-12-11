@@ -551,6 +551,51 @@ impl App {
         if apply {
             self.activate(Cmd::Lighting);
         }
+        ui.add_space(18.0);
+        self.reactive_panel(ui);
+    }
+
+    /// Reactive keys: on/off, flash colour, fade. Saved at once; the helper picks it up by itself
+    /// (it's software, nothing is written to the keyboard's settings).
+    fn reactive_panel(&mut self, ui: &mut egui::Ui) {
+        let sel = self.sel;
+        let mut r = self.store.profiles[sel].reactive.clone();
+        let mode = self.store.profiles[sel].light.mode.clone();
+        let supported = kludgekit::reactive::supported_mode(&mode);
+        ui.label(RichText::new("Reactive keys").strong());
+        ui.add_space(4.0);
+        ui.add_enabled_ui(supported, |ui| {
+            ui.checkbox(&mut r.enabled, "Flash keys when I press them")
+                .on_disabled_hover_text("Works with Static, Per-key colours and Off");
+            ui.add_enabled_ui(r.enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Flash colour");
+                    ui.color_edit_button_srgb(&mut r.color);
+                    let mut hex = kstore::color_hex(r.color);
+                    if ui.add(egui::TextEdit::singleline(&mut hex).desired_width(76.0).font(egui::TextStyle::Monospace)).changed() {
+                        if let Some(c) = kstore::parse_color(&hex) {
+                            r.color = c;
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Fade");
+                    ui.add(egui::Slider::new(&mut r.fade_ms, kludgekit::reactive::FADE_MIN_MS..=kludgekit::reactive::FADE_MAX_MS)
+                        .suffix(" ms").logarithmic(true));
+                });
+            });
+        });
+        let note = if !supported {
+            "Works with Static, Per-key colours and Off. The other effects are animated inside the keyboard, and reactive frames would hide them."
+        } else if !self.store.settings.start_at_login {
+            "The helper is switched off (Settings \u{2192} Start with the computer), so keys won't flash."
+        } else {
+            "Runs in the helper on this computer, so it works while you're logged in. Changes apply straight away; nothing is saved in the keyboard."
+        };
+        ui.label(RichText::new(note).small().color(if supported && self.store.settings.start_at_login { Color32::GRAY } else { WARN }));
+        if r != self.store.profiles[sel].reactive {
+            self.store.profiles[sel].reactive = r;
+            self.save();
+        }
     }
 
     /// Draws the RK61 and returns the key that was clicked (and whether it was a right-click).

@@ -6,6 +6,7 @@
 //!   games  – polls /proc every 2 s and reports which game profile should be active
 //!   idle   – watches for typing and reports idle / active
 //!   macros – watches the keyboard's key reports for macro keys and types the macros (Linux)
+//!   reactive – watches key presses and streams per-key frames while keys flash (Linux)
 //!   tray   – the system tray icon (D-Bus); reports menu clicks
 //!   main   – owns every keyboard write; receives all reports over one channel
 //!
@@ -390,6 +391,13 @@ pub fn run() -> i32 {
         spawn_restarting("idle", move || idle_thread(tx.clone()));
     }
     let macros: Arc<Mutex<Vec<Macro>>> = Arc::new(Mutex::new(Vec::new()));
+    // The profile on the keyboard (active, game or focused), for reactive lighting.
+    let on_keyboard: Arc<Mutex<Option<Profile>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(windows))]
+    {
+        let on_keyboard = on_keyboard.clone();
+        spawn_restarting("reactive", move || reactive_thread(on_keyboard.clone()));
+    }
     #[cfg(target_os = "linux")]
     {
         let tx = tx.clone();
@@ -465,6 +473,11 @@ pub fn run() -> i32 {
         if let Ok(mut m) = macros.lock() {
             if *m != w.profile.macros {
                 *m = w.profile.macros.clone();
+            }
+        }
+        if let Ok(mut p) = on_keyboard.lock() {
+            if p.as_ref() != Some(&w.profile) {
+                *p = Some(w.profile.clone());
             }
         }
         let new_reason = (game_now.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
@@ -587,6 +600,71 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
             tx.send(Report::Focus(p)).is_ok()
         },
     );
+}
+
+// ---------------------------------------------------------------- reactive lighting
+
+/// Flash pressed keys (see reactive.rs). Reads the same key reports as macros, and sends frames
+/// only while something glows, plus one to restore the profile's colours.
+#[cfg(not(windows))]
+fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
+    use crate::reactive::{base_colours, usage_to_led, Keys, Streamer};
+    let mut watch = crate::hidwatch::Watch::new(crate::hidwatch::Hidraw, Duration::from_secs(3));
+    let mut keys: std::collections::HashMap<String, Keys> = std::collections::HashMap::new();
+    let mut streamer = Streamer::default();
+    let mut kb: Option<Keyboard> = None;
+    let mut map_for: Option<(String, Vec<(String, String)>)> = None;
+    let mut map = std::collections::HashMap::new();
+    let mut quiet_since = Instant::now();
+    loop {
+        let profile = on_keyboard.lock().ok().and_then(|p| p.clone());
+        let Some(p) = profile else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let key = (p.name.clone(), p.keys.clone());
+        if map_for.as_ref() != Some(&key) {
+            map = usage_to_led(&p);
+            map_for = Some(key);
+        }
+        let on = p.reactive.enabled && crate::reactive::supported_mode(&p.light.mode);
+        let polled = watch.poll(|node, report| {
+            if !on {
+                return;
+            }
+            let (down, up) = keys.entry(node.to_string()).or_default().feed(report);
+            for u in down {
+                if let Some(led) = map.get(&u) {
+                    streamer.press(*led);
+                }
+            }
+            for u in up {
+                if let Some(led) = map.get(&u) {
+                    streamer.release(*led);
+                }
+            }
+        });
+        if polled.reopened {
+            keys.clear();
+            streamer.reset(); // a replugged keyboard shows its own lighting again
+            kb = None;
+        }
+        let base = base_colours(&p);
+        if let Some(frame) = streamer.tick(Instant::now(), base.as_deref(), &p.reactive) {
+            if kb.is_none() {
+                kb = Keyboard::open(None, false, false).ok();
+            }
+            let sent = kb.as_ref().map(|k| k.send_frame(&frame).is_ok()).unwrap_or(false);
+            if !sent {
+                kb = None;
+                streamer.reset();
+            }
+            quiet_since = Instant::now();
+        } else if kb.is_some() && quiet_since.elapsed() > Duration::from_secs(5) {
+            kb = None; // let go of the device between bursts
+        }
+        std::thread::sleep(Duration::from_millis(if on { 8 } else { 100 }));
+    }
 }
 
 // ---------------------------------------------------------------- macros

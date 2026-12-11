@@ -16,6 +16,7 @@ pub mod models;
 pub mod perm;
 pub mod presets;
 pub mod protocol;
+pub mod reactive;
 pub mod report;
 pub mod service;
 pub mod store;

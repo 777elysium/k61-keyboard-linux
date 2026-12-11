@@ -44,8 +44,22 @@ The official software waits about 2 ms between sending a command and reading the
 | `0x11` | 10 (640 bytes) | Key mapping |
 | `0x13` | 18 (1152 bytes) | Lighting |
 
-The software uses other sections too (`0x15`, `0x19`, `0x20`, ...), probably for macros. They are
-not documented here.
+The software uses other sections too (`0x15`, `0x19`, ...), probably for macros and the Fn layer.
+They are not documented here.
+
+## Per-key frame (`0x20`, 8 pages)
+
+What RK's software streams (about every 30 ms) for animated per-key lighting. Unlike the sections
+above it has no "begin" and no "apply":
+
+1. `04 20 00 00 00 00 00 00 08` (read the reply)
+2. 8 data pages: up to 128 entries of `[LED position, R, G, B]`, in any order, zero-filled
+3. `04 02` (read the reply)
+
+Checked on a real RK61 (0c45:8016): a frame shows immediately, and after unplugging and replugging
+the keyboard is back to its stored lighting, so frames are **not** saved in the keyboard's memory
+and can be streamed. A frame stays on the keys until something replaces it (another frame, a
+lighting write, or a replug). KludgeKit's reactive keys use this; `kludgekit frame-test` sends one.
 
 ## Lighting section (`0x13`, 1152 bytes)
 
