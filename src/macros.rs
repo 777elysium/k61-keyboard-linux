@@ -15,6 +15,85 @@
 //!   wait 250              pauses, in milliseconds (up to 10000)
 //!   # comment
 //! Text and keys are typed as key presses, so they go to whichever window has focus.
+//!
+//! Each macro has a mode: run once per press, repeat while the key is held, or toggle a loop on
+//! and off with each press. Repeats wait `repeat_ms` between rounds. Pressing a macro key while
+//! another macro is playing stops it instead of starting a new one.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Once,
+    /// Repeat while the key is held; stops on release.
+    Hold,
+    /// The first press starts a loop, the next press stops it.
+    Toggle,
+}
+
+impl Mode {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Mode::Once => "once",
+            Mode::Hold => "hold",
+            Mode::Toggle => "toggle",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<Mode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "once" => Some(Mode::Once),
+            "hold" => Some(Mode::Hold),
+            "toggle" | "loop" => Some(Mode::Toggle),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Once => "Run once per press",
+            Mode::Hold => "Repeat while held",
+            Mode::Toggle => "Toggle a loop on/off",
+        }
+    }
+}
+
+/// Pause between rounds of a repeating macro, in milliseconds.
+pub const REPEAT_DEFAULT: u32 = 150;
+pub const REPEAT_MIN: u32 = 20;
+pub const REPEAT_MAX: u32 = 10_000;
+
+/// What the helper should do about a macro key event.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Start { slot: u8, repeat: bool },
+    Stop,
+}
+
+/// Turns macro key presses and releases into start/stop commands. `playing` is whether a macro
+/// is running right now (the helper knows when one finishes).
+#[derive(Default)]
+pub struct Runner {
+    running: Option<(u8, Mode)>,
+}
+
+impl Runner {
+    pub fn event(&mut self, slot: u8, pressed: bool, mode: Mode, playing: bool) -> Option<Command> {
+        if !playing {
+            self.running = None;
+        }
+        if pressed {
+            if playing {
+                self.running = None;
+                return Some(Command::Stop); // any macro key stops what's playing (toggles a loop off)
+            }
+            self.running = Some((slot, mode));
+            return Some(Command::Start { slot, repeat: mode != Mode::Once });
+        }
+        if playing && self.running == Some((slot, Mode::Hold)) {
+            self.running = None;
+            return Some(Command::Stop); // released the held key
+        }
+        None
+    }
+}
 
 /// Number of macro slots per profile.
 pub const SLOTS: u8 = 7;
@@ -272,6 +351,34 @@ pub fn play_on(sink: &mut dyn KeySink, actions: &[Action], cancel: &std::sync::a
     result
 }
 
+/// Play the actions over and over with `interval` between rounds until cancelled (or `max_rounds`,
+/// for tests). Keys are released after every round and on cancel, as in `play_on`.
+pub fn play_repeating(sink: &mut dyn KeySink, actions: &[Action], cancel: &std::sync::atomic::AtomicBool,
+                      key_gap: std::time::Duration, interval: std::time::Duration, max_rounds: Option<usize>)
+                      -> Result<Played, String> {
+    use std::sync::atomic::Ordering;
+    let mut rounds = 0;
+    loop {
+        if play_on(sink, actions, cancel, key_gap)? == Played::Cancelled {
+            return Ok(Played::Cancelled);
+        }
+        rounds += 1;
+        if max_rounds.is_some_and(|m| rounds >= m) {
+            return Ok(Played::Finished);
+        }
+        let until = std::time::Instant::now() + interval;
+        while std::time::Instant::now() < until {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(Played::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5).min(until - std::time::Instant::now()));
+        }
+        if actions.is_empty() && interval.is_zero() {
+            return Ok(Played::Finished); // nothing to repeat; don't spin
+        }
+    }
+}
+
 /// Every key code the virtual keyboard may need to send.
 pub fn all_codes() -> Vec<u16> {
     let mut v: Vec<u16> = KEYS.iter().map(|k| k.1).chain(MODS.iter().map(|m| m.1))
@@ -309,12 +416,25 @@ pub struct TriggerWatch {
 }
 
 impl TriggerWatch {
+    /// New presses only (slot numbers).
     pub fn feed(&mut self, report: &[u8]) -> Vec<u8> {
+        self.events(report).into_iter().filter(|e| e.1).map(|e| e.0).collect()
+    }
+
+    /// Presses and releases: (slot, pressed).
+    pub fn events(&mut self, report: &[u8]) -> Vec<(u8, bool)> {
         let Some(now) = pressed_usages(report) else { return Vec::new() };
         let now: Vec<u8> = now.into_iter().filter(|u| slot_for_usage(*u).is_some()).collect();
-        let fresh = now.iter().filter(|u| !self.held.contains(u)).filter_map(|u| slot_for_usage(*u)).collect();
+        let mut ev: Vec<(u8, bool)> = self.held.iter().filter(|u| !now.contains(u))
+            .filter_map(|u| slot_for_usage(*u)).map(|s| (s, false)).collect();
+        ev.extend(now.iter().filter(|u| !self.held.contains(u)).filter_map(|u| slot_for_usage(*u)).map(|s| (s, true)));
         self.held = now;
-        fresh
+        ev
+    }
+
+    /// Slots held right now (to stop "hold" macros if the keyboard goes away mid-hold).
+    pub fn held_slots(&self) -> Vec<u8> {
+        self.held.iter().filter_map(|u| slot_for_usage(*u)).collect()
     }
 }
 
@@ -487,6 +607,62 @@ mod tests {
         assert_eq!(play_on(&mut k, &acts, &std::sync::atomic::AtomicBool::new(false), GAP), Ok(Played::Finished));
         assert!(k.down.is_empty());
         assert_eq!(k.log.iter().filter(|e| e.1).count(), k.log.iter().filter(|e| !e.1).count());
+    }
+
+    #[test]
+    fn hold_repeats_until_release_and_toggle_until_the_next_press() {
+        let mut r = Runner::default();
+        // Hold: press starts a repeating run, release stops it.
+        assert_eq!(r.event(3, true, Mode::Hold, false), Some(Command::Start { slot: 3, repeat: true }));
+        assert_eq!(r.event(3, false, Mode::Hold, true), Some(Command::Stop));
+        // Toggle: press starts, release does nothing, next press stops.
+        assert_eq!(r.event(2, true, Mode::Toggle, false), Some(Command::Start { slot: 2, repeat: true }));
+        assert_eq!(r.event(2, false, Mode::Toggle, true), None);
+        assert_eq!(r.event(2, true, Mode::Toggle, true), Some(Command::Stop));
+        assert_eq!(r.event(2, false, Mode::Toggle, false), None);
+        // Once: runs once; pressing during playback stops it; release does nothing.
+        assert_eq!(r.event(1, true, Mode::Once, false), Some(Command::Start { slot: 1, repeat: false }));
+        assert_eq!(r.event(1, false, Mode::Once, true), None);
+        assert_eq!(r.event(5, true, Mode::Hold, true), Some(Command::Stop)); // another key stops it
+        // Releasing a different key than the held one doesn't stop the hold.
+        assert_eq!(r.event(4, true, Mode::Hold, false), Some(Command::Start { slot: 4, repeat: true }));
+        assert_eq!(r.event(6, false, Mode::Once, true), None);
+    }
+
+    #[test]
+    fn trigger_watch_reports_releases() {
+        let mut w = TriggerWatch::default();
+        assert_eq!(w.events(&[0, 0, 0x69, 0x6A, 0, 0, 0, 0]), vec![(1, true), (2, true)]);
+        assert_eq!(w.held_slots(), vec![1, 2]);
+        assert_eq!(w.events(&[0, 0, 0x6A, 0, 0, 0, 0, 0]), vec![(1, false)]);
+        assert_eq!(w.events(&[0, 0, 0, 0, 0, 0, 0, 0]), vec![(2, false)]);
+    }
+
+    #[test]
+    fn repeating_play_loops_releases_keys_and_stops_promptly() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        let acts = actions(&parse("keys shift+1 2").unwrap());
+        let mut k = Fake::new();
+        let r = play_repeating(&mut k, &acts, &AtomicBool::new(false), GAP, std::time::Duration::ZERO, Some(5));
+        assert_eq!(r, Ok(Played::Finished));
+        assert_eq!(k.log.iter().filter(|e| **e == (3, true)).count(), 5); // "2" pressed once per round
+        assert!(k.down.is_empty());
+        // Cancelled from another thread during the pause between rounds.
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        let h = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(120)); f2.store(true, Ordering::SeqCst); });
+        let mut k = Fake::new();
+        let t = std::time::Instant::now();
+        let r = play_repeating(&mut k, &acts, &flag, GAP, std::time::Duration::from_millis(50), None);
+        h.join().unwrap();
+        assert_eq!(r, Ok(Played::Cancelled));
+        assert!(t.elapsed() < std::time::Duration::from_millis(400));
+        assert!(k.down.is_empty());
+        // A key failing mid-loop ends it with nothing held.
+        let mut k = Fake::new();
+        k.fail_at = Some(7);
+        assert!(play_repeating(&mut k, &acts, &AtomicBool::new(false), GAP, std::time::Duration::ZERO, None).is_err());
+        assert!(k.down.is_empty());
     }
 
     #[test]

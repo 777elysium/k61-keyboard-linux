@@ -427,30 +427,41 @@ fn macro_thread(current: Arc<Mutex<Vec<Macro>>>) {
     let mut watch = crate::hidwatch::Watch::new(crate::hidwatch::Hidraw, Duration::from_secs(3));
     // One trigger watcher per node: each interface reports only its own keys.
     let mut triggers: std::collections::HashMap<String, TriggerWatch> = std::collections::HashMap::new();
+    let mut runner = crate::macros::Runner::default();
     loop {
-        let mut pressed: Vec<u8> = Vec::new();
+        let mut events: Vec<(u8, bool)> = Vec::new();
         let polled = watch.poll(|node, report| {
-            pressed.extend(triggers.entry(node.to_string()).or_default().feed(report));
+            events.extend(triggers.entry(node.to_string()).or_default().events(report));
         });
         if polled.reopened {
-            triggers.clear(); // a replugged keyboard starts with nothing held
-        }
-        for slot in pressed {
-            let script = current.lock().ok()
-                .and_then(|m| m.iter().find(|m| m.slot == slot).map(|m| m.script.clone()));
-            let Some(script) = script else { continue };
-            if playing.swap(true, Ordering::SeqCst) {
-                cancel.store(true, Ordering::SeqCst); // second press: stop the running macro
-                continue;
+            // Unplugged or re-enumerated: a held key's release will never arrive, so stop a
+            // repeating macro rather than let it run on.
+            if !triggers.is_empty() && playing.load(Ordering::SeqCst) {
+                cancel.store(true, Ordering::SeqCst);
             }
-            cancel.store(false, Ordering::SeqCst);
-            let (keyboard, playing, cancel) = (keyboard.clone(), playing.clone(), cancel.clone());
-            std::thread::spawn(move || {
-                if let Err(e) = play(&keyboard, &script, &cancel) {
-                    eprintln!("macro {}: {}", slot, e);
+            triggers.clear();
+        }
+        for (slot, pressed) in events {
+            let m = current.lock().ok().and_then(|m| m.iter().find(|m| m.slot == slot).cloned());
+            let Some(m) = m else { continue };
+            match runner.event(slot, pressed, m.mode, playing.load(Ordering::SeqCst)) {
+                Some(crate::macros::Command::Stop) => cancel.store(true, Ordering::SeqCst),
+                Some(crate::macros::Command::Start { repeat, .. }) => {
+                    if playing.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    cancel.store(false, Ordering::SeqCst);
+                    let (keyboard, playing, cancel) = (keyboard.clone(), playing.clone(), cancel.clone());
+                    let interval = if repeat { Some(Duration::from_millis(m.repeat_ms as u64)) } else { None };
+                    std::thread::spawn(move || {
+                        if let Err(e) = play(&keyboard, &m.script, &cancel, interval) {
+                            eprintln!("macro {}: {}", slot, e);
+                        }
+                        playing.store(false, Ordering::SeqCst);
+                    });
                 }
-                playing.store(false, Ordering::SeqCst);
-            });
+                None => {}
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -458,13 +469,17 @@ fn macro_thread(current: Arc<Mutex<Vec<Macro>>>) {
 
 #[cfg(not(windows))]
 fn play(keyboard: &Mutex<Option<crate::uinput::VirtualKeyboard>>, script: &str,
-        cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+        cancel: &std::sync::atomic::AtomicBool, repeat: Option<Duration>) -> Result<(), String> {
     let steps = crate::macros::parse(script)?;
     let mut k = keyboard.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); // survive a past panic
     if k.is_none() {
         *k = Some(crate::uinput::VirtualKeyboard::new()?);
     }
-    let r = k.as_mut().map(|k| k.play(&crate::macros::actions(&steps), cancel).map(|_| ())).unwrap_or(Ok(()));
+    let actions = crate::macros::actions(&steps);
+    let r = k.as_mut().map(|k| match repeat {
+        Some(every) => k.play_repeating(&actions, cancel, every).map(|_| ()),
+        None => k.play(&actions, cancel).map(|_| ()),
+    }).unwrap_or(Ok(()));
     if r.is_err() {
         *k = None; // destroying it releases anything still down; a fresh one is made next time
     }

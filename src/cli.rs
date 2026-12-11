@@ -20,7 +20,8 @@ Usage:
   kludgekit keys reset               every key back to normal (also clears key notes)
   kludgekit macro list               macros in the active profile
   kludgekit macro show N             print macro N's script
-  kludgekit macro set N [--name NAME] [--file FILE]   script from FILE or standard input
+  kludgekit macro set N [--name NAME] [--file FILE] [--mode once|hold|toggle] [--repeat MS]
+                                     script from FILE or standard input
   kludgekit macro clear N
   kludgekit macro play N [--delay SECONDS]   type macro N now (for desktop shortcuts and testing)
   kludgekit profile list | use NAME
@@ -299,7 +300,8 @@ fn macro_cmd(words: &[String], flags: &std::collections::HashMap<String, String>
             for n in 1..=crate::macros::SLOTS {
                 let keys: Vec<&str> = p.keys.iter().filter(|(_, t)| *t == format!("Macro {}", n)).map(|(k, _)| k.as_str()).collect();
                 match p.macro_slot(n) {
-                    Some(m) => println!("{}  {:<20} {}{}", n, if m.name.is_empty() { "(no name)" } else { &m.name },
+                    Some(m) => println!("{}  {:<20} {:<7} {}{}", n, if m.name.is_empty() { "(no name)" } else { &m.name },
+                                        if m.mode == crate::macros::Mode::Once { "once".to_string() } else { format!("{}/{}ms", m.mode.id(), m.repeat_ms) },
                                         crate::macros::summary(&m.script),
                                         if keys.is_empty() { String::new() } else { format!("  [key: {}]", keys.join(", ")) }),
                     None => println!("{}  (empty)", n),
@@ -334,6 +336,15 @@ fn macro_cmd(words: &[String], flags: &std::collections::HashMap<String, String>
                 flags.get("name").cloned().or_else(|| p.macro_slot(n).map(|m| m.name.clone())).unwrap_or_default()
             };
             p.set_macro(n, &name, &script);
+            if let Some(mode) = flags.get("mode") {
+                let Some(mode) = crate::macros::Mode::from_id(mode) else { return fail(format!("--mode must be once, hold or toggle, not \"{}\"", mode)) };
+                let every = match flags.get("repeat").map(|r| r.trim_end_matches("ms").parse::<u32>()) {
+                    None => p.macro_slot(n).map(|m| m.repeat_ms).unwrap_or(crate::macros::REPEAT_DEFAULT),
+                    Some(Ok(v)) if (crate::macros::REPEAT_MIN..=crate::macros::REPEAT_MAX).contains(&v) => v,
+                    Some(_) => return fail(format!("--repeat must be {}-{} milliseconds", crate::macros::REPEAT_MIN, crate::macros::REPEAT_MAX)),
+                };
+                p.set_macro_mode(n, mode, every);
+            }
             if let Err(e) = st.save() {
                 return fail(e);
             }

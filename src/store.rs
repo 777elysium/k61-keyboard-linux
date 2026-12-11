@@ -169,6 +169,9 @@ pub struct Macro {
     pub slot: u8,
     pub name: String,
     pub script: String,
+    pub mode: crate::macros::Mode,
+    /// Pause between rounds when repeating (hold / toggle), in milliseconds.
+    pub repeat_ms: u32,
 }
 
 /// What to tell the user after importing a colour map; `None` when nothing was imported at all
@@ -296,7 +299,10 @@ impl Profile {
                 if (1..=crate::macros::SLOTS as i64).contains(&slot) && !macros.iter().any(|o| o.slot as i64 == slot) {
                     let name: String = m.get("name").and_then(|v| v.str()).unwrap_or("").trim()
                         .chars().take(MACRO_NAME_MAX).collect();
-                    macros.push(Macro { slot: slot as u8, name, script });
+                    let mode = m.get("mode").and_then(|v| v.str()).and_then(crate::macros::Mode::from_id).unwrap_or_default();
+                    let repeat_ms = m.get("repeat_ms").and_then(|v| v.int()).unwrap_or(crate::macros::REPEAT_DEFAULT as i64)
+                        .clamp(crate::macros::REPEAT_MIN as i64, crate::macros::REPEAT_MAX as i64) as u32;
+                    macros.push(Macro { slot: slot as u8, name, script, mode, repeat_ms });
                 }
             }
             macros.sort_by_key(|m| m.slot);
@@ -333,6 +339,7 @@ impl Profile {
             ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
                 ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
+                ("mode", json::s(m.mode.id())), ("repeat_ms", Json::Num(m.repeat_ms as f64)),
             ])).collect())),
             ("bind", json::obj(vec![("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids))])),
         ])
@@ -350,13 +357,23 @@ impl Profile {
         self.macros.iter().find(|m| m.slot == slot)
     }
 
-    /// Set or clear (empty name and script) a macro slot.
+    /// Set or clear (empty name and script) a macro slot. Keeps its mode and repeat interval.
     pub fn set_macro(&mut self, slot: u8, name: &str, script: &str) {
+        let (mode, repeat_ms) = self.macro_slot(slot).map(|m| (m.mode, m.repeat_ms))
+            .unwrap_or((crate::macros::Mode::Once, crate::macros::REPEAT_DEFAULT));
         self.macros.retain(|m| m.slot != slot);
         let name: String = name.trim().chars().take(MACRO_NAME_MAX).collect();
         if !name.is_empty() || !script.trim().is_empty() {
-            self.macros.push(Macro { slot, name, script: script.to_string() });
+            self.macros.push(Macro { slot, name, script: script.to_string(), mode, repeat_ms });
             self.macros.sort_by_key(|m| m.slot);
+        }
+    }
+
+    /// Change how a macro runs (no-op for an empty slot).
+    pub fn set_macro_mode(&mut self, slot: u8, mode: crate::macros::Mode, repeat_ms: u32) {
+        if let Some(m) = self.macros.iter_mut().find(|m| m.slot == slot) {
+            m.mode = mode;
+            m.repeat_ms = repeat_ms.clamp(crate::macros::REPEAT_MIN, crate::macros::REPEAT_MAX);
         }
     }
 
@@ -680,6 +697,14 @@ mod macro_tests {
         assert_eq!(back.target_label("Macro 2"), "Macro 2: Build order");
         let caps = protocol::key_by_id("Caps").unwrap().pos.unwrap();
         assert_eq!(back.keymap(), vec![(caps, [2, 0, 0x6A, 0])]); // F15
+        let mut moded = back.clone();
+        moded.set_macro_mode(2, crate::macros::Mode::Hold, 5);
+        let again = Profile::from_json(&moded.to_json()).unwrap();
+        assert_eq!(again.macro_slot(2).unwrap().mode, crate::macros::Mode::Hold);
+        assert_eq!(again.macro_slot(2).unwrap().repeat_ms, crate::macros::REPEAT_MIN); // clamped
+        moded.set_macro(2, "renamed", "keys 4");
+        assert_eq!(moded.macro_slot(2).unwrap().mode, crate::macros::Mode::Hold); // editing keeps the mode
+        assert_eq!(back.macro_slot(2).unwrap().mode, crate::macros::Mode::Once); // old files: once
         let mut cleared = back.clone();
         cleared.set_macro(2, "", "  ");
         assert!(cleared.macros.is_empty());

@@ -102,6 +102,11 @@ mod sys {
         pub fn play(&mut self, actions: &[Action], cancel: &AtomicBool) -> Result<Played, String> {
             crate::macros::play_on(self, actions, cancel, Duration::from_millis(6))
         }
+
+        /// Type the actions repeatedly, `interval` apart, until cancelled.
+        pub fn play_repeating(&mut self, actions: &[Action], cancel: &AtomicBool, interval: Duration) -> Result<Played, String> {
+            crate::macros::play_repeating(self, actions, cancel, Duration::from_millis(6), interval, None)
+        }
     }
 
     impl KeySink for VirtualKeyboard {
@@ -156,6 +161,10 @@ impl VirtualKeyboard {
     }
     pub fn play(&mut self, _actions: &[Action], _cancel: &std::sync::atomic::AtomicBool)
                 -> Result<crate::macros::Played, String> {
+        Err("Macros work on Linux only for now.".into())
+    }
+    pub fn play_repeating(&mut self, _actions: &[Action], _cancel: &std::sync::atomic::AtomicBool,
+                          _interval: std::time::Duration) -> Result<crate::macros::Played, String> {
         Err("Macros work on Linux only for now.".into())
     }
 }

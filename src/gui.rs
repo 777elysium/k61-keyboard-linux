@@ -1005,6 +1005,31 @@ impl App {
             self.store.profiles[sel].set_macro(slot, &name, &script);
             self.save();
         }
+        if let Some(m) = self.store.profiles[sel].macro_slot(slot).cloned() {
+            let (mut mode, mut every) = (m.mode, m.repeat_ms);
+            ui.horizontal(|ui| {
+                ui.label("When the key is pressed");
+                egui::ComboBox::new("macro-mode", "").width(180.0).selected_text(mode.label()).show_ui(ui, |ui| {
+                    for md in [macros::Mode::Once, macros::Mode::Hold, macros::Mode::Toggle] {
+                        ui.selectable_value(&mut mode, md, md.label());
+                    }
+                });
+                if mode != macros::Mode::Once {
+                    ui.label("pause between rounds");
+                    ui.add(egui::DragValue::new(&mut every).range(macros::REPEAT_MIN..=macros::REPEAT_MAX).suffix(" ms").speed(5));
+                }
+            });
+            let hint = match mode {
+                macros::Mode::Once => "Plays once. Pressing any macro key while it plays stops it.",
+                macros::Mode::Hold => "Plays over and over while you hold the key, and stops when you let go.",
+                macros::Mode::Toggle => "The first press starts a loop; the next press of any macro key stops it.",
+            };
+            ui.label(RichText::new(hint).small().color(Color32::GRAY));
+            if (mode, every) != (m.mode, m.repeat_ms) {
+                self.store.profiles[sel].set_macro_mode(slot, mode, every);
+                self.save();
+            }
+        }
         match macros::parse(&script) {
             Ok(steps) if steps.is_empty() => {}
             Ok(_) => { ui.label(RichText::new(format!("\u{2713} {}", macros::summary(&script))).small().color(Color32::from_rgb(74, 222, 128))); }
