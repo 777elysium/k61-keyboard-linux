@@ -197,6 +197,13 @@ impl Profile {
         self.notes.iter().find(|(k, _)| k == id).map(|(_, t)| t.as_str())
     }
 
+    /// "Reset all keys": back to the default layout, and drop every key note too.
+    /// Per-key colours are lighting, so they stay.
+    pub fn reset_keys(&mut self) {
+        self.keys.clear();
+        self.notes.clear();
+    }
+
     /// (LED position, colour) for the device.
     pub fn per_key_leds(&self) -> Vec<(u8, [u8; 3])> {
         if self.light.mode != "custom" {
@@ -426,5 +433,18 @@ mod note_tests {
         assert_eq!(back.note("Nope"), None); // unknown keys are dropped
         assert_eq!(back.note("E").unwrap().chars().count(), NOTE_MAX);
         assert!(back.keymap().is_empty() && back.per_key_leds().is_empty()); // notes never reach the keyboard
+    }
+
+    #[test]
+    fn reset_keys_clears_remaps_and_notes_but_not_colours() {
+        let mut p = Profile::from_json(&json::parse(
+            r##"{"name":"game","keys":{"Caps":"Esc"},"per_key":{"W":"#ff0000"},"notes":{"Q":"grenade"}}"##,
+        ).unwrap()).unwrap();
+        assert!(!p.keymap().is_empty() && p.note("Q").is_some());
+        p.reset_keys();
+        let back = Profile::from_json(&p.to_json()).unwrap();
+        assert!(back.keymap().is_empty());
+        assert_eq!(back.note("Q"), None);
+        assert_eq!(back.per_key.len(), 1);
     }
 }

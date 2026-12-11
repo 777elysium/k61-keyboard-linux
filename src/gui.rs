@@ -726,13 +726,17 @@ impl App {
             if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply keys").strong()).fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
                 apply = true;
             }
-            if ui.add_enabled(!busy, egui::Button::new("Reset all keys").min_size(vec2(140.0, 32.0))).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new("Reset all keys").min_size(vec2(140.0, 32.0)))
+                .on_hover_text("Puts every key back to normal and removes all key notes")
+                .clicked()
+            {
                 reset = true;
             }
         });
         if reset {
-            self.store.profiles[sel].keys.clear();
+            self.store.profiles[sel].reset_keys();
             self.remap_key = None;
+            self.note_text.clear();
             apply = true;
         }
         if apply {
