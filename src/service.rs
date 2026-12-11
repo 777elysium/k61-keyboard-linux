@@ -450,6 +450,8 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
                 return true;
             }
             last = Some(p.clone());
+            eprintln!("focus: \"{}\" (pid {}) -> {}", w.class, w.pid,
+                      p.as_deref().map(|n| format!("profile \"{}\"", n)).unwrap_or_else(|| "the active profile".into()));
             tx.send(Report::Focus(p)).is_ok()
         },
     );
