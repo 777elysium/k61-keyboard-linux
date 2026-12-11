@@ -5,9 +5,11 @@ pub mod cli;
 #[cfg(unix)]
 pub mod dbus;
 pub mod device;
+pub mod family;
 pub mod games;
 pub mod json;
 pub mod layer;
+pub mod models;
 pub mod perm;
 pub mod presets;
 pub mod protocol;

@@ -1,6 +1,6 @@
 //! Talking to the keyboard with HID feature reports (Linux hidraw / Windows hid.dll).
 
-use crate::protocol::*;
+use crate::family::{self, Family};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -9,6 +9,17 @@ pub struct Iface {
     pub node: String,
     pub iface: String,
     pub feature_len: usize, // data bytes of the feature report (64 for the config interface)
+    pub vid: u16,
+    pub pid: u16,
+}
+
+/// An RK keyboard seen on the system (any family), for status messages and the report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detected {
+    pub vid: u16,
+    pub pid: u16,
+    pub family: Family,
+    pub nodes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,6 +27,8 @@ pub enum Status {
     Ready,
     Missing,
     Permission,
+    /// An RK keyboard is plugged in, but from a family the app can't write to yet.
+    Unsupported,
 }
 
 pub struct Keyboard {
@@ -25,7 +38,7 @@ pub struct Keyboard {
     verbose: bool,
 }
 
-fn hex(buf: &[u8]) -> String {
+pub(crate) fn hex(buf: &[u8]) -> String {
     let n = if std::env::var_os("RK61_FULL_DUMP").is_some() { buf.len() } else { 12 };
     buf.iter().take(n).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
 }
@@ -40,7 +53,7 @@ impl Keyboard {
             Some(n) => n.to_string(),
             None => match ifaces.first() {
                 Some(i) => i.node.clone(),
-                None => return Err("Keyboard (0c45:8016) not found. Plug it in with the USB cable.".into()),
+                None => return Err(not_found_message()),
             },
         };
         let handle = sys::open(&node)?;
@@ -89,58 +102,6 @@ impl Keyboard {
         }
         Ok(reply[3])
     }
-
-    /// Write one settings section: begin, choose the section, data pages, save, apply.
-    pub fn write_section(&self, section: u8, data: &[u8], pages: usize) -> Result<Vec<u8>, String> {
-        let _lock = device_lock();
-        let mut status = vec![self.command(&[0x04, 0x18])?]; // begin
-        let mut header = [0u8; 64];
-        header[0] = 0x04;
-        header[1] = section;
-        header[8] = pages as u8;
-        status.push(self.command(&header)?); // which section, how many pages
-        for i in 0..pages {
-            self.send(&data[64 * i..64 * (i + 1)])?;
-            sleep(Duration::from_millis(4));
-        }
-        status.push(self.command(&[0x04, 0x02])?); // save
-        status.push(self.command(&[0x04, 0xF0])?); // apply
-        // RK's own software reads these replies but never acts on them, and some steps can
-        // answer 0 even when the change works. Only give up if the keyboard never said OK.
-        if !status.contains(&1) {
-            return Err(format!(
-                "The keyboard didn't respond (replies: {}). Run 'rk61-keyboard debug' and share the output.",
-                hex(&status)
-            ));
-        }
-        Ok(status)
-    }
-
-    pub fn set_lighting(&self, l: &Light, per_key: &[(u8, [u8; 3])]) -> Result<(), String> {
-        self.write_section(SEC_LIGHT, &build_light_section(l, per_key), LIGHT_PAGES).map(|_| ())
-    }
-
-    /// Per-key colour frame (section 0x20), sent the way RK's software streams it:
-    /// header, 8 pages, then 04 02. No "begin" and no "apply" step.
-    pub fn send_frame(&self, leds: &[(u8, [u8; 3])]) -> Result<Vec<u8>, String> {
-        let _lock = device_lock();
-        let data = build_frame(leds);
-        let mut header = [0u8; 64];
-        header[0] = 0x04;
-        header[1] = SEC_FRAME;
-        header[8] = FRAME_PAGES as u8;
-        let mut status = vec![self.command(&header)?];
-        for i in 0..FRAME_PAGES {
-            self.send(&data[64 * i..64 * (i + 1)])?;
-            sleep(Duration::from_millis(4));
-        }
-        status.push(self.command(&[0x04, 0x02])?);
-        Ok(status)
-    }
-
-    pub fn set_keymap(&self, mapping: &[(u8, [u8; 4])]) -> Result<(), String> {
-        self.write_section(SEC_KEYMAP, &build_keymap_section(mapping), KEYMAP_PAGES).map(|_| ())
-    }
 }
 
 impl Drop for Keyboard {
@@ -152,7 +113,7 @@ impl Drop for Keyboard {
 }
 
 /// A lock file so the app window and the background dimmer never talk to the keyboard at once.
-fn device_lock() -> Option<std::fs::File> {
+pub(crate) fn device_lock() -> Option<std::fs::File> {
     let dir = crate::store::config_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("device.lock")).ok()?;
@@ -160,15 +121,51 @@ fn device_lock() -> Option<std::fs::File> {
     Some(f) // unlocked when dropped
 }
 
+/// Interfaces of keyboards the app can write to (the Sonix RK61), config interface first.
 pub fn find() -> Vec<Iface> {
-    let mut v = sys::find();
+    let mut v: Vec<Iface> = sys::scan().into_iter()
+        .filter(|i| family::classify(i.vid, i.pid).is_some_and(|f| f.can_write()))
+        .collect();
     v.sort_by_key(|i| (i.feature_len < 63, i.iface != "mi_00" && i.iface != "1.0"));
     v
+}
+
+/// Every RK keyboard plugged in, of any family, one entry per keyboard.
+pub fn detect() -> Vec<Detected> {
+    let mut out: Vec<Detected> = Vec::new();
+    for i in sys::scan() {
+        let Some(family) = family::classify(i.vid, i.pid) else { continue };
+        match out.iter_mut().find(|d| d.vid == i.vid && d.pid == i.pid) {
+            Some(d) => d.nodes.push(i.node),
+            None => out.push(Detected { vid: i.vid, pid: i.pid, family, nodes: vec![i.node] }),
+        }
+    }
+    out
+}
+
+/// All HID interfaces with a vendor ID used by RK keyboards (0c45, 258a), known or not.
+/// Read-only: only looks at device listings. Used by `kludgekit report`.
+pub fn scan_rk_vendors() -> Vec<Iface> {
+    sys::scan().into_iter()
+        .filter(|i| i.vid == family::sonix::VID || i.vid == family::sinowealth::VID)
+        .collect()
+}
+
+/// Why there's no writable keyboard: nothing plugged in, or an RK model the app can't write yet.
+pub fn not_found_message() -> String {
+    match detect().into_iter().find(|d| !d.family.can_write()) {
+        Some(d) => format!(
+            "Found an RK keyboard with a {} chip ({:04x}:{:04x}). KludgeKit can't change its settings yet. \
+             Run 'kludgekit report' and share the output to help add it.",
+            d.family.chip(), d.vid, d.pid),
+        None => "Keyboard not found. Plug it in with the USB cable.".into(),
+    }
 }
 
 pub fn status() -> Status {
     let ifaces: Vec<Iface> = find().into_iter().filter(|i| i.feature_len >= 63).collect();
     match ifaces.first() {
+        None if detect().iter().any(|d| !d.family.can_write()) => Status::Unsupported,
         None => Status::Missing,
         Some(i) => match sys::open(&i.node) {
             Ok(h) => {
@@ -183,9 +180,8 @@ pub fn status() -> Status {
 // ---------------------------------------------------------------- Linux
 
 #[cfg(not(windows))]
-mod sys {
+pub(crate) mod sys {
     use super::Iface;
-    use crate::protocol::{PID, VID};
     use std::fs::{self, File, OpenOptions};
     use std::os::raw::{c_int, c_ulong};
     use std::os::unix::io::AsRawFd;
@@ -242,14 +238,25 @@ mod sys {
         bits.into_iter().map(|(id, b)| (id, ((b + 7) / 8) as usize)).collect()
     }
 
-    pub fn find() -> Vec<Iface> {
-        let want = format!("HID_ID=0003:{:08X}:{:08X}", VID, PID);
+    /// HID_ID=bbbb:vvvvvvvv:pppppppp from a hidraw device's uevent.
+    pub fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
+        let v = uevent.lines().find_map(|l| l.strip_prefix("HID_ID="))?;
+        let mut it = v.trim().split(':');
+        let bus = u16::from_str_radix(it.next()?, 16).ok()?;
+        let vid = u32::from_str_radix(it.next()?, 16).ok()? as u16;
+        let pid = u32::from_str_radix(it.next()?, 16).ok()? as u16;
+        Some((bus, vid, pid))
+    }
+
+    /// Every USB hidraw interface (bus 0003), read from sysfs.
+    pub fn scan() -> Vec<Iface> {
         let mut out = Vec::new();
         let Ok(dir) = fs::read_dir("/sys/class/hidraw") else { return out };
         for e in dir.flatten() {
             let p = e.path();
-            let uevent = fs::read_to_string(p.join("device/uevent")).unwrap_or_default().to_uppercase();
-            if !uevent.contains(&want) {
+            let uevent = fs::read_to_string(p.join("device/uevent")).unwrap_or_default();
+            let Some((bus, vid, pid)) = parse_hid_id(&uevent) else { continue };
+            if bus != 0x0003 {
                 continue;
             }
             let desc = fs::read(p.join("device/report_descriptor")).unwrap_or_default();
@@ -259,7 +266,7 @@ mod sys {
                 .and_then(|r| r.file_name().map(|n| n.to_string_lossy().to_string()))
                 .unwrap_or_default();
             let iface = iface.rsplit(':').next().unwrap_or("").to_string();
-            out.push(Iface { node: format!("/dev/{}", e.file_name().to_string_lossy()), iface, feature_len: flen });
+            out.push(Iface { node: format!("/dev/{}", e.file_name().to_string_lossy()), iface, feature_len: flen, vid, pid });
         }
         out.sort_by(|a, b| a.node.cmp(&b.node));
         out
@@ -300,9 +307,8 @@ mod sys {
 // ---------------------------------------------------------------- Windows
 
 #[cfg(windows)]
-mod sys {
+pub(crate) mod sys {
     use super::Iface;
-    use crate::protocol::{PID, VID};
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -416,14 +422,16 @@ mod sys {
         out
     }
 
-    pub fn find() -> Vec<Iface> {
-        let want = format!("vid_{:04x}&pid_{:04x}", VID, PID);
+    fn hex_after(s: &str, tag: &str) -> Option<u16> {
+        let i = s.find(tag)? + tag.len();
+        u16::from_str_radix(s.get(i..i + 4)?, 16).ok()
+    }
+
+    pub fn scan() -> Vec<Iface> {
         let mut out = Vec::new();
         for path in paths() {
             let lower = path.to_lowercase();
-            if !lower.contains(&want) {
-                continue;
-            }
+            let (Some(vid), Some(pid)) = (hex_after(&lower, "vid_"), hex_after(&lower, "pid_")) else { continue };
             let Some(h) = open_access(&path, 0) else { continue }; // access 0 works for keyboards too
             let mut flen = 0usize;
             unsafe {
@@ -439,7 +447,7 @@ mod sys {
             }
             let iface = lower.split('&').find(|p| p.starts_with("mi_")).map(|p| p[..5.min(p.len())].to_string())
                 .unwrap_or_default();
-            out.push(Iface { node: path, iface, feature_len: flen });
+            out.push(Iface { node: path, iface, feature_len: flen, vid, pid });
         }
         out
     }
@@ -512,5 +520,16 @@ mod tests {
         assert_eq!(j.get("a").unwrap(), &crate::json::Json::Arr(vec![
             crate::json::Json::Num(1.0), crate::json::Json::Bool(true), crate::json::Json::Null,
             crate::json::Json::Str("x\"y\u{e9}".into())]));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod scan_tests {
+    #[test]
+    fn reads_usb_ids_from_uevent() {
+        let u = "DRIVER=hid-generic\nHID_ID=0003:00000C45:00008016\nHID_NAME=SONiX USB DEVICE\n";
+        assert_eq!(super::sys::parse_hid_id(u), Some((3, 0x0C45, 0x8016)));
+        assert_eq!(super::sys::parse_hid_id("HID_ID=0005:0000258A:0000004A"), Some((5, 0x258A, 0x004A)));
+        assert_eq!(super::sys::parse_hid_id("HID_NAME=x"), None);
     }
 }

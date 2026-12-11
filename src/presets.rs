@@ -1,7 +1,7 @@
 //! Static per-key layout generators for the profile editor. These only build colour lists;
 //! nothing here touches the keyboard.
 
-use crate::protocol::{Key, LAYOUT};
+use crate::protocol::{layout, Key};
 
 pub type Rgb = [u8; 3];
 pub type PerKey = Vec<(String, Rgb)>;
@@ -26,7 +26,7 @@ pub const THEMES: [Theme; 4] = [
 ];
 
 fn all(f: impl Fn(&Key) -> Rgb) -> PerKey {
-    LAYOUT.iter().map(|k| (k.id.to_string(), f(k))).collect()
+    layout().iter().map(|k| (k.id.to_string(), f(k))).collect()
 }
 
 /// Alphas / modifiers / accents.

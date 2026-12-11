@@ -198,11 +198,15 @@ impl App {
                 Some(Status::Ready) => (Color32::from_rgb(74, 222, 128), "Keyboard connected"),
                 Some(Status::Missing) => (Color32::from_rgb(248, 113, 113), "Keyboard not found: plug in the USB cable"),
                 Some(Status::Permission) => (Color32::from_rgb(250, 204, 21), "Keyboard found, needs permission"),
+                Some(Status::Unsupported) => (Color32::from_rgb(250, 204, 21), "RK keyboard found, not supported yet"),
                 None => (Color32::GRAY, "Checking\u{2026}"),
             };
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
-            ui.label(text);
+            let l = ui.label(text);
+            if self.status == Some(Status::Unsupported) {
+                l.on_hover_text(rk61::device::not_found_message());
+            }
             if layer::SUPPORTED {
                 ui.add_space(16.0);
                 let text = match self.top_row {
@@ -460,7 +464,7 @@ impl App {
         let s = width / 632.0;
         let (area, _) = ui.allocate_exact_size(vec2(632.0 * s, 210.0 * s), Sense::hover());
         let mut clicked = None;
-        for k in protocol::LAYOUT.iter() {
+        for k in protocol::layout().iter() {
             let r = Rect::from_min_size(area.min + vec2(k.x as f32 * s, k.y as f32 * s), vec2(k.w as f32 * s, k.h as f32 * s)).shrink(1.0);
             let resp = ui.interact(r, ui.scope_id().with(k.id), Sense::click());
             let (bg, sub, selected, note) = look(k);
@@ -539,7 +543,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("Fill all keys").clicked() {
                 let c = self.paint;
-                self.store.profiles[sel].per_key = protocol::LAYOUT.iter().map(|k| (k.id.to_string(), c)).collect();
+                self.store.profiles[sel].per_key = protocol::layout().iter().map(|k| (k.id.to_string(), c)).collect();
                 self.save();
             }
             if ui.button("Clear all").clicked() {

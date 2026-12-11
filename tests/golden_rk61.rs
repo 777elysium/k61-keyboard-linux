@@ -24,7 +24,7 @@ fn profile(json: &str) -> Profile {
 fn everything() -> Profile {
     let mut p = profile(r#"{"name":"all","lighting":{"mode":"custom","brightness":11}}"#);
     let targets = protocol::targets();
-    for (i, k) in protocol::LAYOUT.iter().enumerate() {
+    for (i, k) in protocol::layout().iter().enumerate() {
         p.per_key.push((k.id.to_string(), [i as u8, 255 - i as u8, (i * 7) as u8]));
         if k.pos.is_some() {
             p.keys.push((k.id.to_string(), targets[(i * 5) % targets.len()].0.clone()));
@@ -57,7 +57,7 @@ fn rk61_bytes_are_unchanged() {
 
 #[test]
 fn rk61_layout_and_targets_are_unchanged() {
-    let layout: String = protocol::LAYOUT.iter().map(|k| {
+    let layout: String = protocol::layout().iter().map(|k| {
         format!("{}|{}|{:?}|{}|{}|{}|{}|{:?}|{};", k.id, k.label, k.code, k.x, k.y, k.w, k.h, k.pos, k.led)
     }).collect();
     let targets: String = protocol::targets().iter().map(|t| format!("{}|{}|{:?};", t.0, t.1, t.2)).collect();

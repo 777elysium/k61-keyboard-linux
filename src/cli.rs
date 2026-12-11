@@ -37,7 +37,7 @@ fn key_id(name: &str) -> Option<&'static str> {
     if !alias.is_empty() {
         return Some(alias);
     }
-    protocol::LAYOUT.iter().find(|k| k.pos.is_some() && (k.id.eq_ignore_ascii_case(&n) || k.label.eq_ignore_ascii_case(&n)))
+    protocol::layout().iter().find(|k| k.pos.is_some() && (k.id.eq_ignore_ascii_case(&n) || k.label.eq_ignore_ascii_case(&n)))
         .map(|k| k.id)
 }
 
