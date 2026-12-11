@@ -736,7 +736,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Speed");
-                ui.add_enabled_ui(!matches!(l.mode.as_str(), "static" | "off" | "custom" | "audio" | "openrgb"), |ui| {
+                ui.add_enabled_ui(!matches!(l.mode.as_str(), "static" | "off" | "custom" | "audio" | "openrgb" | "network"), |ui| {
                     ui.add(egui::Slider::new(&mut l.speed, 0..=15));
                 });
                 ui.end_row();
@@ -767,6 +767,7 @@ impl App {
                                         (PipeWire), and the helper running.").color(Color32::GRAY));
             }
             "openrgb" => self.openrgb_panel(ui),
+            "network" => self.network_panel(ui),
             _ => {}
         }
         ui.add_space(14.0);
@@ -787,6 +788,68 @@ impl App {
         }
         ui.add_space(18.0);
         self.reactive_panel(ui);
+    }
+
+    /// Network mode: where KludgeKit listens for DDP / E1.31, and the LED order.
+    fn network_panel(&mut self, ui: &mut egui::Ui) {
+        let leds = protocol::layout().len();
+        ui.label(RichText::new(format!("Other programs paint the keyboard as a strip of {} LEDs: OpenRGB (add an E1.31 or DDP device), \
+            Artemis through OpenRGB, or any LED tool. The helper listens while this effect is on; when nothing arrives, your per-key \
+            colours show.", leds)).color(Color32::GRAY));
+        ui.add_space(4.0);
+        let st = &mut self.store.settings;
+        let before = (st.net_bind.clone(), st.ddp_port, st.e131_port, st.e131_universe);
+        egui::Grid::new("net").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label("Listen on");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut st.net_bind, "127.0.0.1".to_string(), "This computer only");
+                ui.selectable_value(&mut st.net_bind, "0.0.0.0".to_string(), "Local network too");
+            });
+            ui.end_row();
+            ui.label("DDP port");
+            let mut d = st.ddp_port as u32;
+            if ui.add(egui::DragValue::new(&mut d).range(0..=65535)).on_hover_text("0 turns DDP off. Default 4048.").changed() {
+                st.ddp_port = d as u16;
+            }
+            ui.end_row();
+            ui.label("E1.31 port, universe");
+            ui.horizontal(|ui| {
+                let mut e = st.e131_port as u32;
+                if ui.add(egui::DragValue::new(&mut e).range(0..=65535)).on_hover_text("0 turns E1.31 off. Default 5568.").changed() {
+                    st.e131_port = e as u16;
+                }
+                let mut u = st.e131_universe as u32;
+                if ui.add(egui::DragValue::new(&mut u).range(1..=63999)).on_hover_text("Channels from 1: R, G, B per LED").changed() {
+                    st.e131_universe = u as u16;
+                }
+            });
+            ui.end_row();
+        });
+        if before != (st.net_bind.clone(), st.ddp_port, st.e131_port, st.e131_universe) {
+            self.save();
+        }
+        egui::CollapsingHeader::new("LED order").id_salt("net-order").show(ui, |ui| {
+            let order = kludgekit::netlight::strip_order(protocol::layout());
+            let grid = kludgekit::effects::Grid::current();
+            let mut row = usize::MAX;
+            let mut line = String::new();
+            let mut first = 0;
+            for (i, k) in order.iter().enumerate() {
+                let r = grid.keys[&k.led].2;
+                if r != row && !line.is_empty() {
+                    ui.monospace(format!("{:>2}\u{2013}{:<2} {}", first, i - 1, line));
+                    line.clear();
+                }
+                if line.is_empty() {
+                    first = i;
+                }
+                row = r;
+                line.push_str(k.label);
+                line.push(' ');
+            }
+            ui.monospace(format!("{:>2}\u{2013}{:<2} {}", first, order.len() - 1, line));
+            ui.label(RichText::new("Rows top to bottom, keys left to right. Test it with: kludgekit net-test (or --e131)").small().color(Color32::GRAY));
+        });
     }
 
     /// OpenRGB mode: where OpenRGB's SDK server is, and which device or zone to copy.

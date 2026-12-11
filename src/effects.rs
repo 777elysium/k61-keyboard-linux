@@ -162,6 +162,14 @@ pub fn from_leds(grid: &Grid, base: &[(u8, [u8; 3])], colours: &[[u8; 3]], matri
     }).collect()
 }
 
+/// Network-strip pixels onto the keys: pixel n lights the nth LED of `strip`.
+pub fn from_strip(base: &[(u8, [u8; 3])], strip: &[u8], pixels: &[[u8; 3]]) -> Frame {
+    base.iter().map(|(led, c)| {
+        let px = strip.iter().position(|l| l == led).and_then(|i| pixels.get(i));
+        (*led, px.copied().unwrap_or(*c))
+    }).collect()
+}
+
 // ---------------------------------------------------------------- the effects together
 
 /// Draws the profile's software effect, if it has one. Owns the audio capture and the OpenRGB
@@ -171,11 +179,15 @@ pub struct Effects {
     started: Instant,
     audio: Option<crate::audio::Meter>,
     openrgb: Option<crate::openrgb::Feed>,
+    network: Option<crate::netlight::Receiver>,
+    /// LEDs in network-strip order.
+    strip: Vec<u8>,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Effects { grid: Grid::current(), started: Instant::now(), audio: None, openrgb: None }
+        Effects { grid: Grid::current(), started: Instant::now(), audio: None, openrgb: None, network: None,
+                  strip: crate::netlight::strip_order(crate::protocol::layout()).iter().map(|k| k.led).collect() }
     }
 }
 
@@ -188,6 +200,9 @@ impl Effects {
         }
         if p.light.mode != "openrgb" {
             self.openrgb = None;
+        }
+        if p.light.mode != "network" {
+            self.network = None; // closes the ports
         }
         match p.light.mode.as_str() {
             "fire" => Some(fire(&self.grid, base, now.saturating_duration_since(self.started).as_secs_f32(), p.light.speed)),
@@ -207,14 +222,27 @@ impl Effects {
                 let (colours, matrix) = self.openrgb.as_ref()?.latest()?;
                 Some(from_leds(&self.grid, base, &colours, matrix.as_ref()))
             }
+            "network" => {
+                let want = crate::netlight::Config {
+                    bind: settings.net_bind.clone(), ddp_port: settings.ddp_port, e131_port: settings.e131_port,
+                    universe: settings.e131_universe, leds: self.strip.len(),
+                };
+                if self.network.as_ref().map(|r| r.config() != &want).unwrap_or(true) {
+                    self.network = None; // free the ports before binding again
+                    self.network = Some(crate::netlight::Receiver::start(want));
+                }
+                let pixels = self.network.as_ref()?.latest()?;
+                Some(from_strip(base, &self.strip, &pixels))
+            }
             _ => None,
         }
     }
 
-    /// Stop capturing audio and drop the OpenRGB connection (before the helper exits).
+    /// Stop capturing audio, drop the OpenRGB connection and close the network ports.
     pub fn stop(&mut self) {
         self.audio = None;
         self.openrgb = None;
+        self.network = None;
     }
 }
 

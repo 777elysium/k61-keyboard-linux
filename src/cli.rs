@@ -32,6 +32,8 @@ Usage:
   kludgekit info | debug             show the detected keyboard
   kludgekit report                   details of every RK keyboard, for bug reports (read-only)
   kludgekit frame-test [--color RRGGBB]  test: send ONE per-key frame (for reactive effects research)
+  kludgekit net-test [--e131] [--to HOST:PORT] [--universe N] [--seconds S]
+                                     send a test rainbow to the network lighting receiver
   kludgekit layouts                  keyboard models and where to add layout files
   kludgekit service                  the background helper (started at login by the app)
 Options: --dry-run (print packets, send nothing)";
@@ -334,6 +336,25 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             }
         }
         "colors" | "colours" => colors_cmd(words, flags, dry),
+        "net-test" => {
+            let st = Store::load();
+            let e131 = flags.contains_key("e131");
+            let port = if e131 { st.settings.e131_port } else { st.settings.ddp_port };
+            let bind = if st.settings.net_bind == "0.0.0.0" { "127.0.0.1".to_string() } else { st.settings.net_bind.clone() };
+            let to = flags.get("to").cloned().unwrap_or_else(|| format!("{}:{}", bind, port));
+            let universe = flags.get("universe").and_then(|u| u.parse().ok()).unwrap_or(st.settings.e131_universe);
+            let secs = flags.get("seconds").and_then(|s| s.parse().ok()).unwrap_or(10u64);
+            let leds = protocol::layout().len();
+            println!("Sending a rainbow to {} over {} ({} LEDs{}) for {} s. Set the profile's effect to \"Network (DDP / E1.31)\" and keep the helper running to see it.",
+                     to, if e131 { "E1.31" } else { "DDP" }, leds, if e131 { format!(", universe {}", universe) } else { String::new() }, secs);
+            match crate::netlight::send_test(e131, &to, universe, leds, secs) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    1
+                }
+            }
+        }
         other => {
             eprintln!("Unknown command '{}'.\n\n{}", other, HELP);
             2
@@ -342,7 +363,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
 }
 
 /// Flags that take no value.
-const BOOL_FLAGS: [&str; 2] = ["replace", "apply"];
+const BOOL_FLAGS: [&str; 3] = ["replace", "apply", "e131"];
 
 /// Split arguments into words and --flags.
 pub fn parse_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<String, String>, bool) {

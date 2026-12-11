@@ -16,6 +16,7 @@ pub mod json;
 pub mod layer;
 pub mod macros;
 pub mod models;
+pub mod netlight;
 pub mod openrgb;
 pub mod perm;
 pub mod presets;

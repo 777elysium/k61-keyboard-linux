@@ -292,7 +292,7 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                             Some(m) => Some(m),
                             None => {
                                 let effects: Vec<&str> = protocol::MODES.iter().map(|m| m.0).collect();
-                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, fire, audio, openrgb, or a built-in effect: {}.",
+                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, fire, audio, openrgb, network, or a built-in effect: {}.",
                                                   name, effects.join(", ")));
                                 None
                             }

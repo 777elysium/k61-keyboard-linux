@@ -113,7 +113,7 @@ own shell.) It logs focus changes, macro plays and reactive keys turning on or o
 
 ## Software effects
 
-Besides the keyboard's built-in effects, the **Effect** list has three that KludgeKit's helper
+Besides the keyboard's built-in effects, the **Effect** list has four that KludgeKit's helper
 draws about 30 times a second over your per-key colours (which also stay on the keyboard as its
 resting colours):
 
@@ -125,6 +125,14 @@ resting colours):
 - **OpenRGB**: copies a device or zone from OpenRGB. Turn on OpenRGB's SDK server, pick
   **Find devices** (default `127.0.0.1:6742`, changeable), then a device and zone. If OpenRGB
   closes, your colours show until it's back.
+- **Network (DDP / E1.31)**: KludgeKit listens for DDP on `127.0.0.1:4048` and E1.31 (sACN) on
+  `127.0.0.1:5568`, universe 1 (all changeable; "Local network too" listens on every address).
+  Add a 61-LED DDP or E1.31 device in OpenRGB pointing there, and OpenRGB, Artemis (through
+  OpenRGB) or any LED tool can paint the keys. LED *n* is the *n*th key in physical order, rows
+  top to bottom and left to right (`Esc 1 … Backspace`, `Tab … \`, `Caps … Enter`,
+  `LShift … RShift`, `LCtrl Win LAlt Space RAlt Menu RCtrl Fn`); for E1.31, channels from 1 are
+  R, G, B per LED. Without a sender, your colours show. Try it with `kludgekit net-test`
+  (DDP) or `kludgekit net-test --e131`.
 
 Stopping KludgeKit (Quit, logging out, `kill`, Ctrl+C) finishes the frame being sent and puts the
 resting colours back, so keys never stay stuck mid-flash or mid-flame.

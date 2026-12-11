@@ -149,7 +149,7 @@ pub fn color_hex(c: [u8; 3]) -> String {
 
 /// Effects the helper draws on this computer, frame by frame (render loop in service.rs).
 /// The keyboard shows the per-key colours underneath them.
-pub const SOFTWARE_MODES: [&str; 3] = ["fire", "audio", "openrgb"];
+pub const SOFTWARE_MODES: [&str; 4] = ["fire", "audio", "openrgb", "network"];
 
 pub fn is_software(mode: &str) -> bool {
     SOFTWARE_MODES.contains(&mode)
@@ -600,6 +600,11 @@ pub struct Settings {
     /// Where OpenRGB's SDK server listens (OpenRGB lighting mode).
     pub openrgb_host: String,
     pub openrgb_port: u16,
+    /// Network lighting (DDP / E1.31 receiver): address to listen on, ports (0 = off), universe.
+    pub net_bind: String,
+    pub ddp_port: u16,
+    pub e131_port: u16,
+    pub e131_universe: u16,
 }
 
 pub const OPENRGB_HOST: &str = "127.0.0.1";
@@ -613,7 +618,9 @@ pub fn is_kde() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true,
-                   switch_on_focus: is_kde(), openrgb_host: OPENRGB_HOST.into(), openrgb_port: OPENRGB_PORT }
+                   switch_on_focus: is_kde(), openrgb_host: OPENRGB_HOST.into(), openrgb_port: OPENRGB_PORT,
+                   net_bind: crate::netlight::BIND.into(), ddp_port: crate::netlight::DDP_PORT,
+                   e131_port: crate::netlight::E131_PORT, e131_universe: 1 }
     }
 }
 
@@ -657,6 +664,14 @@ impl Store {
                 Some(v) => v == "focused",
                 None => is_kde(),
             };
+            if let Some(n) = j.get("network") {
+                settings.net_bind = n.get("bind").and_then(|v| v.str()).map(str::trim).filter(|h| !h.is_empty())
+                    .unwrap_or(crate::netlight::BIND).to_string();
+                let port = |k: &str, d: u16| n.get(k).and_then(|v| v.int()).filter(|p| (0..=65535).contains(p)).map(|p| p as u16).unwrap_or(d);
+                settings.ddp_port = port("ddp_port", crate::netlight::DDP_PORT);
+                settings.e131_port = port("e131_port", crate::netlight::E131_PORT);
+                settings.e131_universe = n.get("universe").and_then(|v| v.int()).filter(|u| (1..=63999).contains(u)).unwrap_or(1) as u16;
+            }
             if let Some(o) = j.get("openrgb") {
                 settings.openrgb_host = o.get("host").and_then(|v| v.str()).map(str::trim).filter(|h| !h.is_empty())
                     .unwrap_or(OPENRGB_HOST).to_string();
@@ -752,6 +767,8 @@ impl Store {
             ("start_at_login", Json::Bool(s.start_at_login)),
             ("switch_on", json::s(if s.switch_on_focus { "focused" } else { "running" })),
             ("openrgb", json::obj(vec![("host", json::s(&s.openrgb_host)), ("port", json::n(s.openrgb_port as i64))])),
+            ("network", json::obj(vec![("bind", json::s(&s.net_bind)), ("ddp_port", json::n(s.ddp_port as i64)),
+                                       ("e131_port", json::n(s.e131_port as i64)), ("universe", json::n(s.e131_universe as i64))])),
         ]);
         write_atomic(&dir.join("settings.json"), &settings.to_string())?;
         let mut keep = Vec::new();
