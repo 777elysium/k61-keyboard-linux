@@ -76,6 +76,9 @@ struct App {
     /// Fingerprints of what the keyboard last accepted (lighting, keys), re-read every second.
     written: (Option<u64>, Option<u64>),
     written_read: std::time::Instant,
+    /// What the helper reports about focus switching, re-read every second.
+    focus_status: (String, Vec<kludgekit::focus::Seen>),
+    focus_read: std::time::Instant,
     note_text: String,
     macro_slot: u8,
     recording: Option<Recording>,
@@ -144,6 +147,8 @@ impl App {
             remap_key: None,
             written: (None, None),
             written_read: std::time::Instant::now() - Duration::from_secs(10),
+            focus_status: (String::new(), Vec::new()),
+            focus_read: std::time::Instant::now() - Duration::from_secs(10),
             note_text: String::new(),
             macro_slot: 1,
             recording: None,
@@ -860,6 +865,71 @@ impl App {
         ui.label(RichText::new("Fn can't be remapped, so the Fn layer always keeps working.").small().color(Color32::GRAY));
     }
 
+    /// Focus switching: what the helper is doing, and recently focused windows to link.
+    fn focus_panel(&mut self, ui: &mut egui::Ui) {
+        if self.focus_read.elapsed() > Duration::from_secs(1) {
+            self.focus_status = kludgekit::focus::read_status();
+            self.focus_read = std::time::Instant::now();
+        }
+        let (state, recent) = self.focus_status.clone();
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let (colour, text) = if !service::is_running() {
+                (WARN, "The helper isn't running. Turn on Settings \u{2192} Start with the computer.".to_string())
+            } else if state.is_empty() {
+                (Color32::GRAY, "Starting\u{2026}".to_string())
+            } else if state.starts_with("Watching") {
+                (Color32::from_rgb(74, 222, 128), state.clone())
+            } else {
+                (WARN, state.clone())
+            };
+            ui.label(RichText::new(text).color(colour));
+            if recent.is_empty() {
+                ui.label(RichText::new("Click into your game, then come back here: it will show up below.").small().color(Color32::GRAY));
+                return;
+            }
+            ui.label(RichText::new("Recently focused windows").small().color(Color32::GRAY));
+            let sel = self.sel;
+            let this = self.profile().name.clone();
+            let mut link = None;
+            egui::Grid::new("focused").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+                for w in &recent {
+                    let title = if w.caption.is_empty() { w.class.clone() } else { format!("{}  ({})", w.caption, w.class) };
+                    ui.label(title).on_hover_text(format!("Process: {}", w.names.join(", ")));
+                    match &w.profile {
+                        Some(p) => ui.label(RichText::new(format!("\u{2192} {}", p)).color(Color32::from_rgb(74, 222, 128))),
+                        None => ui.label(RichText::new("\u{2192} \u{2605} active profile").color(Color32::GRAY)),
+                    };
+                    let target = match w.link() {
+                        kludgekit::focus::Link::Steam(id) => format!("Steam {}", id),
+                        kludgekit::focus::Link::Program(n) => n,
+                    };
+                    let enabled = sel != 0 && w.profile.as_deref() != Some(this.as_str());
+                    if ui.add_enabled(enabled, egui::Button::new(format!("Link to \u{201c}{}\u{201d}", this)))
+                        .on_hover_text(format!("Adds {} to this profile's links", target))
+                        .on_disabled_hover_text(if sel == 0 { "The default profile is for everything else; pick a game profile on the left." } else { "Already linked" })
+                        .clicked()
+                    {
+                        link = Some(w.link());
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(l) = link {
+                let p = &mut self.store.profiles[sel];
+                match l {
+                    kludgekit::focus::Link::Steam(id) if !p.steam_ids.contains(&id) => p.steam_ids.push(id),
+                    kludgekit::focus::Link::Program(n) if !p.processes.iter().any(|x| x.eq_ignore_ascii_case(&n)) => p.processes.push(n),
+                    _ => {}
+                }
+                self.save();
+                self.load_bind_text();
+                self.say(format!("Linked. Focusing that window now switches to \u{201c}{}\u{201d}.", this), false);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     fn game_tab(&mut self, ui: &mut egui::Ui) {
         if self.bind_for != self.sel {
             self.load_bind_text();
@@ -884,6 +954,9 @@ impl App {
                 self.save();
             }
         });
+        if auto && self.store.settings.switch_on_focus {
+            self.focus_panel(ui);
+        }
         ui.label(RichText::new(if self.store.settings.switch_on_focus {
             "Macros switch the moment the window gets focus. Lighting and keys follow within a few seconds: each switch is written to the keyboard's memory, so quick alt-tabs are combined."
         } else {

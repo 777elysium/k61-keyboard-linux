@@ -81,12 +81,25 @@ pub fn scan() -> Vec<Proc> {
     Vec::new() // automatic switching is Linux-only for now
 }
 
+/// A program name without the endings Windows and Linux game builds add, so "soh" matches
+/// "soh.elf" or "soh.exe", and "openmw" matches "openmw.x86_64".
+fn stem(n: &str) -> &str {
+    for ext in [".exe", ".elf", ".x86_64", ".x86", ".appimage", ".bin", ".sh"] {
+        if let Some(s) = n.strip_suffix(ext) {
+            return s;
+        }
+    }
+    n
+}
+
 /// Does a profile's binding match a running process?
 pub fn matches(p: &Profile, procs: &[Proc]) -> bool {
     let names: Vec<String> = p.processes.iter().map(|s| base(s)).filter(|s| !s.is_empty()).collect();
     procs.iter().any(|pr| {
         names.iter().any(|n| {
-            pr.names.iter().any(|c| c == n || (n.len() > 15 && c.len() == 15 && n.starts_with(c.as_str())))
+            pr.names.iter().any(|c| {
+                c == n || stem(c) == stem(n) || (n.len() > 15 && c.len() == 15 && n.starts_with(c.as_str()))
+            })
         }) || pr.steam.as_ref().map(|id| p.steam_ids.iter().any(|s| s.trim() == id)).unwrap_or(false)
     })
 }
@@ -116,5 +129,13 @@ mod tests {
         q.processes = vec!["/usr/bin/supertuxkart-launcher".into()];
         assert!(matches(&q, &[Proc { names: vec!["supertuxkart-la".into()], steam: None }]));
         assert_eq!(base(r"Z:\Games\Elden Ring\Game\eldenring.exe"), "eldenring.exe");
+        // build endings don't matter: "soh" / "soh.exe" match a native "soh.elf"
+        let mut soh = Profile::new("SoH");
+        soh.processes = vec!["soh.exe".into()];
+        assert!(matches(&soh, &[Proc { names: vec!["soh.elf".into()], steam: None }]));
+        let mut mw = Profile::new("OpenMW");
+        mw.processes = vec!["openmw".into()];
+        assert!(matches(&mw, &[Proc { names: vec!["openmw.x86_64".into()], steam: None }]));
+        assert!(!matches(&mw, &[Proc { names: vec!["openmw-launcher".into()], steam: None }]));
     }
 }

@@ -72,6 +72,103 @@ pub fn profile_for<'a>(profiles: &'a [Profile], w: &Window, process: Option<Proc
     profiles.iter().filter(|p| p.is_bound()).find(|p| games::matches(p, &cands))
 }
 
+// ---------------------------------------------------------------- status for the window
+
+/// A window the helper saw get focus, for the Game tab's "recently focused" list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub class: String,
+    pub caption: String,
+    /// Names of the window's process (comm, program, .exe arguments).
+    pub names: Vec<String>,
+    pub steam: Option<String>,
+    /// The profile it switched to, if any.
+    pub profile: Option<String>,
+}
+
+impl Seen {
+    /// The best thing to link a profile to: a Steam ID, else the game's .exe, else the window class.
+    pub fn link(&self) -> Link {
+        if let Some(id) = self.steam.clone().or_else(|| {
+            self.class.strip_prefix("steam_app_").filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())).map(String::from)
+        }) {
+            return Link::Steam(id);
+        }
+        if let Some(exe) = self.names.iter().find(|n| n.ends_with(".exe")) {
+            return Link::Program(exe.clone());
+        }
+        Link::Program(self.class.to_lowercase())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    Steam(String),
+    Program(String),
+}
+
+fn status_file() -> std::path::PathBuf {
+    crate::store::config_dir().join("focus-status.json")
+}
+
+/// (what the helper is doing, recently focused windows newest first)
+pub fn read_status() -> (String, Vec<Seen>) {
+    use crate::json::Json;
+    let Some(j) = std::fs::read_to_string(status_file()).ok().and_then(|t| crate::json::parse(&t)) else {
+        return (String::new(), Vec::new());
+    };
+    let state = j.get("state").and_then(|v| v.str()).unwrap_or("").to_string();
+    let mut seen = Vec::new();
+    if let Some(Json::Arr(items)) = j.get("recent") {
+        for i in items {
+            let st = |k: &str| i.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
+            let names = match i.get("names") {
+                Some(Json::Arr(a)) => a.iter().filter_map(|v| v.str().map(String::from)).collect(),
+                _ => Vec::new(),
+            };
+            seen.push(Seen { class: st("class"), caption: st("caption"), names,
+                             steam: Some(st("steam")).filter(|v| !v.is_empty()),
+                             profile: Some(st("profile")).filter(|v| !v.is_empty()) });
+        }
+    }
+    (state, seen)
+}
+
+fn write_status(state: &str, recent: &[Seen]) {
+    use crate::json::{self, Json};
+    let items = recent.iter().map(|w| json::obj(vec![
+        ("class", json::s(&w.class)), ("caption", json::s(&w.caption)),
+        ("names", Json::Arr(w.names.iter().map(|n| json::s(n)).collect())),
+        ("steam", json::s(w.steam.as_deref().unwrap_or(""))), ("profile", json::s(w.profile.as_deref().unwrap_or(""))),
+    ])).collect();
+    let _ = std::fs::create_dir_all(crate::store::config_dir());
+    let _ = std::fs::write(status_file(), json::obj(vec![("state", json::s(state)), ("recent", Json::Arr(items))]).to_string());
+}
+
+/// Set what the helper is doing ("Waiting for KWin", "Watching windows", ...), keeping the list.
+pub fn set_state(state: &str) {
+    let (_, recent) = read_status();
+    write_status(state, &recent);
+}
+
+/// Add a focused window to the front of the list (one entry per window class, 8 at most).
+pub fn record(w: &Window, process: Option<&Proc>, profile: Option<&str>) {
+    let (state, mut recent) = read_status();
+    if w.class.is_empty() {
+        return;
+    }
+    recent.retain(|s| s.class != w.class);
+    recent.insert(0, Seen {
+        class: w.class.clone(),
+        caption: w.caption.chars().take(80).collect(),
+        names: process.map(|p| p.names.clone()).unwrap_or_default(),
+        steam: process.and_then(|p| p.steam.clone()),
+        profile: profile.map(String::from),
+    });
+    recent.truncate(8);
+    write_status(&state, &recent);
+}
+
 /// The process behind a window (Linux /proc).
 pub fn process_of(w: &Window) -> Option<Proc> {
     games::process(w.pid)
@@ -118,6 +215,17 @@ mod watch {
         Ok(owner)
     }
 
+    /// Is this bus connection KWin's? Its well-known name's owner, or any connection belonging to
+    /// the kwin_wayland / kwin_x11 process.
+    fn from_kwin(c: &mut Conn, sender: &str, owner: &str) -> bool {
+        if sender == owner {
+            return true;
+        }
+        let Ok(m) = bus_call(c, "GetConnectionUnixProcessID", vec![s(sender)]) else { return false };
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", m.arg_int(0))).unwrap_or_default();
+        matches!(comm.trim(), "kwin_wayland" | "kwin_x11" | "kwin")
+    }
+
     fn still_loaded(c: &mut Conn) -> bool {
         kwin(c, "/Scripting", "org.kde.kwin.Scripting", "isScriptLoaded", vec![s(SCRIPT_NAME)])
             .map(|m| matches!(m.body.first(), Some(Val::Bool(true))))
@@ -132,6 +240,9 @@ mod watch {
     /// `on_focus(window)` is called for every focus change KWin reports.
     pub fn run(enabled: impl Fn() -> bool, mut on_focus: impl FnMut(Window) -> bool) {
         loop {
+            if !enabled() {
+                set_state("Off");
+            }
             while !enabled() {
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -139,6 +250,7 @@ mod watch {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("focus switching: no session bus ({})", e);
+                    set_state("Can't reach the session bus (is a desktop session running?)");
                     std::thread::sleep(Duration::from_secs(10));
                     continue;
                 }
@@ -147,6 +259,7 @@ mod watch {
                 .map(|m| m.arg_int(0) == 1).unwrap_or(false);
             if !named {
                 eprintln!("focus switching: another helper owns {}", BUS_NAME);
+                set_state("Another KludgeKit helper is handling focus switching");
                 std::thread::sleep(Duration::from_secs(10));
                 continue;
             }
@@ -154,10 +267,13 @@ mod watch {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("focus switching: {}", e);
+                    set_state(&format!("Waiting for KWin: {}", e));
                     std::thread::sleep(Duration::from_secs(15)); // KWin may still be starting at login
                     continue;
                 }
             };
+            set_state("Watching windows (KWin script loaded)");
+            eprintln!("focus switching: KWin script loaded");
             let mut checked = Instant::now();
             loop {
                 if !enabled() {
@@ -176,12 +292,17 @@ mod watch {
                 }
                 match c.next(Duration::from_secs(1)) {
                     Ok(Some(m)) if m.kind == CALL => {
-                        if m.path == PATH && m.interface == IFACE && m.member == "Activated" && m.sender == kwin_owner {
+                        let ours = m.path == PATH && m.interface == IFACE && m.member == "Activated";
+                        if ours && from_kwin(&mut c, &m.sender.clone(), &kwin_owner) {
                             let _ = c.reply(&m, vec![]);
                             if !on_focus(parse_call(&m)) {
                                 return;
                             }
                         } else {
+                            if ours {
+                                eprintln!("focus switching: ignored a report from {}, which isn't KWin ({})", m.sender, kwin_owner);
+                                set_state(&format!("Ignored a focus report from {} (not KWin)", m.sender));
+                            }
                             let _ = c.error(&m, "org.freedesktop.DBus.Error.AccessDenied", "not accepted");
                         }
                     }
@@ -228,6 +349,23 @@ mod tests {
         assert_eq!(name(&win("org.kde.konsole", 0), None), None); // alt-tab out: back to the desktop profile
         assert_eq!(name(&win("", 0), None), None); // no window focused
         assert_eq!(name(&win("steam_app_", 0), None), None);
+    }
+
+    #[test]
+    fn suggests_steam_id_then_exe_then_class_as_the_link() {
+        let seen = |class: &str, names: &[&str], steam: Option<&str>| Seen {
+            class: class.into(), caption: String::new(), names: names.iter().map(|s| s.to_string()).collect(),
+            steam: steam.map(String::from), profile: None,
+        };
+        assert_eq!(seen("steam_app_2694490", &["wine64-preloader", "pathofexilesteam.exe"], None).link(), Link::Steam("2694490".into()));
+        assert_eq!(seen("pathofexilesteam.exe", &["pathofexilesteam.exe"], Some("2694490")).link(), Link::Steam("2694490".into()));
+        assert_eq!(seen("soh", &["soh.elf"], None).link(), Link::Program("soh".into()));
+        assert_eq!(seen("Wine", &["wine64-preloader", "game.exe"], None).link(), Link::Program("game.exe".into()));
+        // and a link made from the suggestion matches that window again
+        let mut p = Profile::new("SoH");
+        p.processes = vec!["soh".into()];
+        let w = Window { class: "soh".into(), caption: String::new(), pid: 0 };
+        assert!(profile_for(std::slice::from_ref(&p), &w, Some(Proc { names: vec!["soh.elf".into()], steam: None })).is_some());
     }
 
     #[test]

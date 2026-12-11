@@ -52,14 +52,102 @@ fn open_app() {
     }
 }
 
+/// Which build this is: version plus a fingerprint of the program file, so a helper left running
+/// from an older build (or from "RK61 Keyboard") is recognised and replaced.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let exe = std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        format!("kludgekit {} {:016x}", env!("CARGO_PKG_VERSION"), crate::device::fingerprint(&exe))
+    })
+}
+
+/// The running helper's build id. Some("") for a helper too old to say; None if none runs.
+pub fn running_build() -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT));
+    let s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(700)));
+    let mut line = String::new();
+    let _ = BufReader::new(s).read_line(&mut line);
+    Some(line.trim().to_string())
+}
+
+/// Answer "which build are you?" on the single-instance port, and quit when asked to.
+fn serve_identity(listener: TcpListener, quit: mpsc::Sender<Report>) {
+    use std::io::{BufRead, BufReader, Write};
+    for conn in listener.incoming().flatten() {
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut w = match conn.try_clone() {
+            Ok(w) => w,
+            Err(_) => continue,
+        };
+        let _ = writeln!(w, "{}", build_id());
+        let mut line = String::new();
+        let _ = BufReader::new(conn).read_line(&mut line);
+        if line.trim() == "quit" {
+            let _ = quit.send(Report::Tray(TrayEvent::Quit));
+        }
+    }
+}
+
+/// Stop a helper from an older build. New ones are asked over the port; old ones, which can't
+/// be asked, get SIGTERM (found by their command line: "<rk61-keyboard|kludgekit> service").
+fn stop_old_helper() {
+    use std::io::Write;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT));
+    if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        let _ = writeln!(s, "quit");
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    #[cfg(target_os = "linux")]
+    if is_running() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let me = std::process::id();
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            if pid == me {
+                continue;
+            }
+            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            let args: Vec<String> = cmd.split(|b| *b == 0).filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).to_string()).collect();
+            if is_old_helper(&args) {
+                unsafe {
+                    kill(pid as i32, 15);
+                }
+            }
+        }
+    }
+    for _ in 0..30 {
+        if !is_running() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Command line of a KludgeKit / RK61 Keyboard helper process.
+fn is_old_helper(args: &[String]) -> bool {
+    let exe = args.first().map(|a| a.rsplit('/').next().unwrap_or(a).to_lowercase()).unwrap_or_default();
+    let named = exe == "rk61-keyboard" || exe == "kludgekit" || exe.ends_with(".appimage")
+        && (exe.contains("rk61") || exe.contains("kludgekit"));
+    named && args.get(1).map(|a| a == "service").unwrap_or(false)
+}
+
 pub fn is_running() -> bool {
     TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)).is_err()
 }
 
 /// Start the helper as its own process (no-op if it's already running).
 pub fn spawn() {
-    if is_running() {
-        return;
+    match running_build() {
+        Some(b) if b == build_id() => return, // this build's helper is already running
+        Some(_) => stop_old_helper(),          // an older build's: replace it
+        None if is_running() => stop_old_helper(),
+        None => {}
     }
     if let Some(exe) = self_command() {
         let mut cmd = std::process::Command::new(exe);
@@ -265,10 +353,14 @@ fn apply_unlocked(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
 }
 
 pub fn run() -> i32 {
-    let Ok(_instance) = TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) else {
+    let Ok(instance) = TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) else {
         return 0; // already running
     };
     let (tx, rx) = mpsc::channel();
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || serve_identity(instance, tx));
+    }
     {
         let tx = tx.clone();
         std::thread::spawn(move || games_thread(tx));
@@ -445,7 +537,9 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
         || { let st = store(); st.settings.auto_switch && st.settings.switch_on_focus && st.wants_service() },
         |w| {
             let st = store();
-            let p = crate::focus::profile_for(&st.profiles, &w, crate::focus::process_of(&w)).map(|p| p.name.clone());
+            let proc_ = crate::focus::process_of(&w);
+            let p = crate::focus::profile_for(&st.profiles, &w, proc_.clone()).map(|p| p.name.clone());
+            crate::focus::record(&w, proc_.as_ref(), p.as_deref());
             if last.as_ref() == Some(&p) {
                 return true;
             }
@@ -602,7 +696,18 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_reports, may_write, plug_check, Report, TrayEvent, MIN_GAP};
+    use super::{fold_reports, is_old_helper, may_write, plug_check, Report, TrayEvent, MIN_GAP};
+
+    #[test]
+    fn recognises_helpers_from_older_builds_only() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_old_helper(&a(&["/home/me/.local/bin/rk61-keyboard", "service"])));
+        assert!(is_old_helper(&a(&["./kludgekit", "service"])));
+        assert!(is_old_helper(&a(&["/tmp/.mount_x/RK61-Keyboard-x86_64.AppImage", "service"])));
+        assert!(!is_old_helper(&a(&["./kludgekit"]))); // the window, not the helper
+        assert!(!is_old_helper(&a(&["/usr/bin/somethingelse", "service"])));
+        assert!(!is_old_helper(&a(&["kludgekit", "macro", "play", "1"])));
+    }
     use std::time::{Duration, Instant};
 
     fn v(n: &[&str]) -> Vec<String> {
