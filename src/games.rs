@@ -61,14 +61,28 @@ fn read_proc(p: &std::path::Path) -> Option<Proc> {
             }
         }
     }
-    // Only our own processes' environments are readable, which is exactly what we need.
+    // The program file it was started from (an AppImage's mounted binary, a renamed launcher).
+    if let Ok(exe) = std::fs::read_link(p.join("exe")) {
+        let b = base(&exe.to_string_lossy());
+        let b = b.trim_end_matches(" (deleted)").to_string();
+        if !b.is_empty() && !proc_.names.contains(&b) {
+            proc_.names.push(b);
+        }
+    }
+    // Only our own processes' environments are readable, which is exactly what we need:
+    // SteamAppId / SteamGameId from Steam, and APPIMAGE (the .AppImage file's path), which an
+    // AppImage's processes carry so "SoH-Dewey-Charlie.appimage" matches the game inside it.
     if let Ok(env) = std::fs::read(p.join("environ")) {
         for var in env.split(|b| *b == 0) {
             let v = String::from_utf8_lossy(var);
             if let Some(id) = v.strip_prefix("SteamAppId=").or_else(|| v.strip_prefix("SteamGameId=")) {
-                if !id.is_empty() && id != "0" {
+                if !id.is_empty() && id != "0" && proc_.steam.is_none() {
                     proc_.steam = Some(id.to_string());
-                    break;
+                }
+            } else if let Some(path) = v.strip_prefix("APPIMAGE=") {
+                let b = base(path);
+                if !b.is_empty() && !proc_.names.contains(&b) {
+                    proc_.names.push(b);
                 }
             }
         }
@@ -112,6 +126,36 @@ pub fn running_game<'a>(profiles: &'a [Profile], procs: &[Proc]) -> Option<&'a P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake /proc/<pid> folder, like an AppImage-launched game and a Proton game.
+    #[cfg(not(windows))]
+    #[test]
+    fn reads_appimage_name_program_file_and_steam_id_from_a_process() {
+        let root = std::env::temp_dir().join(format!("kk-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let soh = root.join("100");
+        std::fs::create_dir_all(&soh).unwrap();
+        std::fs::write(soh.join("comm"), "soh.elf\n").unwrap();
+        std::fs::write(soh.join("cmdline"), "/tmp/.mount_SoH-DeAbC/usr/bin/soh.elf\0").unwrap();
+        std::fs::write(soh.join("environ"),
+                       "HOME=/home/me\0APPIMAGE=/run/media/system/Gaming/Recomps/SoH-Dewey-Charlie.appimage\0").unwrap();
+        std::os::unix::fs::symlink("/tmp/.mount_SoH-DeAbC/usr/bin/soh.elf", soh.join("exe")).unwrap();
+        let p = read_proc(&soh).unwrap();
+        assert!(p.names.contains(&"soh-dewey-charlie.appimage".to_string()), "{:?}", p.names);
+        let mut prof = Profile::new("Ship of Harkinian");
+        prof.processes = vec!["SoH-Dewey-Charlie.appimage".into()];
+        assert!(matches(&prof, &[p]));
+
+        let poe = root.join("200");
+        std::fs::create_dir_all(&poe).unwrap();
+        std::fs::write(poe.join("comm"), "PathOfExileStea\n").unwrap();
+        std::fs::write(poe.join("cmdline"), "Z:\\Steam\\PathOfExileSteam.exe\0").unwrap();
+        std::fs::write(poe.join("environ"), "SteamAppId=2694490\0SteamGameId=2694490\0").unwrap();
+        let p = read_proc(&poe).unwrap();
+        assert_eq!(p.steam.as_deref(), Some("2694490"));
+        assert!(p.names.contains(&"pathofexilesteam.exe".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn matches_names_exe_and_steam_ids() {

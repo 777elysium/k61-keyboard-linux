@@ -354,8 +354,16 @@ fn apply_unlocked(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
 
 pub fn run() -> i32 {
     let Ok(instance) = TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) else {
-        return 0; // already running
+        eprintln!("A KludgeKit helper is already running ({}). Stop it first: pkill -f \"kludgekit service\"",
+                  running_build().filter(|b| !b.is_empty()).unwrap_or_else(|| "an older build".into()));
+        return 0;
     };
+    {
+        let st = Store::load();
+        eprintln!("KludgeKit helper started ({}). Active profile \"{}\"; automatic switching {}.", build_id(),
+                  st.settings.active,
+                  if !st.settings.auto_switch { "off" } else if st.settings.switch_on_focus { "by focused window" } else { "by running games" });
+    }
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
@@ -519,6 +527,20 @@ pub fn run() -> i32 {
 
 // ---------------------------------------------------------------- focused window (KDE)
 
+/// Why focus switching isn't running, in words for the log and the Game tab (None when it is).
+#[cfg(target_os = "linux")]
+fn focus_off_reason(st: &Store) -> Option<String> {
+    if !st.settings.auto_switch {
+        Some("automatic switching is off (Game tab)".into())
+    } else if !st.settings.switch_on_focus {
+        Some("switching follows running games; choose \"while its window has focus\" on the Game tab".into())
+    } else if !st.wants_service() {
+        Some("the helper is switched off (Settings)".into())
+    } else {
+        None
+    }
+}
+
 /// While focus switching is on, keeps the KWin script loaded and reports the bound profile of
 /// each focused window (None for any other window: back to the desktop profile).
 #[cfg(target_os = "linux")]
@@ -533,8 +555,24 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
         c.1.clone()
     };
     let mut last: Option<Option<String>> = None;
+    // Log (and show on the Game tab) why it's on or off, each time that changes.
+    let reason: RefCell<Option<Option<String>>> = RefCell::new(None);
     crate::focus::run(
-        || { let st = store(); st.settings.auto_switch && st.settings.switch_on_focus && st.wants_service() },
+        || {
+            let why = focus_off_reason(&store());
+            let mut r = reason.borrow_mut();
+            if r.as_ref() != Some(&why) {
+                match &why {
+                    None => eprintln!("focus switching: on (following the focused window)"),
+                    Some(w) => {
+                        eprintln!("focus switching: off ({})", w);
+                        crate::focus::set_state(&format!("Off: {}", w));
+                    }
+                }
+                *r = Some(why.clone());
+            }
+            why.is_none()
+        },
         |w| {
             let st = store();
             let proc_ = crate::focus::process_of(&w);

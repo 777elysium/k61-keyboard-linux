@@ -59,6 +59,11 @@ pub fn profile_for<'a>(profiles: &'a [Profile], w: &Window, process: Option<Proc
         let steam = class.strip_prefix("steam_app_").filter(|id| id.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty())
             .map(String::from);
         let mut names = vec![class.clone()];
+        // The window title too, so a link written as the game's name ("Path of Exile 2") works.
+        let title = w.caption.trim().to_lowercase();
+        if !title.is_empty() {
+            names.push(title);
+        }
         if !class.ends_with(".exe") {
             names.push(format!("{}.exe", class)); // a profile bound to "soh.exe" also matches class "soh"
         } else {
@@ -240,9 +245,6 @@ mod watch {
     /// `on_focus(window)` is called for every focus change KWin reports.
     pub fn run(enabled: impl Fn() -> bool, mut on_focus: impl FnMut(Window) -> bool) {
         loop {
-            if !enabled() {
-                set_state("Off");
-            }
             while !enabled() {
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -347,6 +349,9 @@ mod tests {
         assert_eq!(name(&win("org.openmw.OpenMW", 0), Some(Proc { names: vec!["openmw".into()], steam: None })).as_deref(),
                    Some("OpenMW")); // matched through the window's process
         assert_eq!(name(&win("org.kde.konsole", 0), None), None); // alt-tab out: back to the desktop profile
+        let titled = Window { class: "steam_app_1".into(), caption: "Path of Exile 2".into(), pid: 0 };
+        let by_title = vec![bound("PoE 2", &["Path of Exile 2"], &[])];
+        assert!(profile_for(&by_title, &titled, None).is_some()); // linked by the game's name
         assert_eq!(name(&win("", 0), None), None); // no window focused
         assert_eq!(name(&win("steam_app_", 0), None), None);
     }

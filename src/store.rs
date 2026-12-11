@@ -448,9 +448,15 @@ pub struct Settings {
     pub switch_on_focus: bool,
 }
 
+/// Running in a KDE Plasma session (where focus switching works).
+pub fn is_kde() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").map(|d| d.to_uppercase().split(':').any(|p| p == "KDE")).unwrap_or(false)
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true, switch_on_focus: false }
+        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true,
+                   switch_on_focus: is_kde() }
     }
 }
 
@@ -489,7 +495,11 @@ impl Store {
             settings.auto_switch = j.get("auto_switch").and_then(|v| v.boolean()).unwrap_or(false);
             settings.tray = j.get("tray").and_then(|v| v.boolean()).unwrap_or(true);
             settings.start_at_login = j.get("start_at_login").and_then(|v| v.boolean()).unwrap_or(true);
-            settings.switch_on_focus = j.get("switch_on").and_then(|v| v.str()) == Some("focused");
+            // Not chosen yet (or dropped by an older build): follow the focused window on KDE Plasma.
+            settings.switch_on_focus = match j.get("switch_on").and_then(|v| v.str()) {
+                Some(v) => v == "focused",
+                None => is_kde(),
+            };
         }
         let mut profiles = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("profiles")) {
