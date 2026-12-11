@@ -2,8 +2,8 @@
 //! profiles, the key layout and the remap targets. The numbers were recorded from the app before
 //! the keyboard-family restructure, so any change to what reaches a real RK61 fails here.
 
-use rk61::protocol::{self, build_frame, build_keymap_section, build_light_section};
-use rk61::store::Profile;
+use kludgekit::protocol::{self, build_frame, build_keymap_section, build_light_section};
+use kludgekit::store::Profile;
 
 /// FNV-1a, 64-bit: a stable fingerprint without extra dependencies.
 fn fnv(bytes: &[u8]) -> u64 {
@@ -16,7 +16,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 fn profile(json: &str) -> Profile {
-    Profile::from_json(&rk61::json::parse(json).unwrap()).unwrap()
+    Profile::from_json(&kludgekit::json::parse(json).unwrap()).unwrap()
 }
 
 /// Every key painted a different colour and every remappable key remapped, cycling through all

@@ -258,8 +258,8 @@ fn pixmaps(st: &Status) -> Val {
 fn item_props(st: &Status) -> Vec<(&'static str, Val)> {
     vec![
         ("Category", s("Hardware")),
-        ("Id", s("rk61-keyboard")),
-        ("Title", s("RK61 Keyboard")),
+        ("Id", s("kludgekit")),
+        ("Title", s("KludgeKit")),
         ("Status", s("Active")),
         ("WindowId", Val::I32(0)),
         ("IconName", s("")),
@@ -270,7 +270,7 @@ fn item_props(st: &Status) -> Vec<(&'static str, Val)> {
         ("AttentionIconPixmap", Val::Arr("(iiay)".into(), vec![])),
         ("AttentionMovieName", s("")),
         ("IconThemePath", s("")),
-        ("ToolTip", Val::Struct(vec![s(""), Val::Arr("(iiay)".into(), vec![]), s("RK61 Keyboard"), s(&tooltip_text(st))])),
+        ("ToolTip", Val::Struct(vec![s(""), Val::Arr("(iiay)".into(), vec![]), s("KludgeKit"), s(&tooltip_text(st))])),
         ("ItemIsMenu", Val::Bool(false)),
         ("Menu", Val::Obj(MENU_PATH.into())),
     ]
@@ -315,7 +315,7 @@ fn label(t: &str) -> Val {
 fn item(st: &Status, id: i32) -> Vec<(&'static str, Val)> {
     match id {
         0 => vec![("children-display", s("submenu"))],
-        ID_OPEN => vec![("label", s("Open RK61 Keyboard"))],
+        ID_OPEN => vec![("label", s("Open KludgeKit"))],
         ID_SEP1 | ID_SEP2 => vec![("type", s("separator"))],
         ID_PROFILES => vec![("label", s("Profile")), ("children-display", s("submenu"))],
         ID_STATE => vec![("label", label(&state_line(st).unwrap_or_default())), ("enabled", Val::Bool(false))],

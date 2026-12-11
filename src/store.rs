@@ -1,6 +1,8 @@
 //! Settings and per-game profiles on disk:
-//!   ~/.config/rk61-rgb/settings.json          (Windows: %APPDATA%\rk61-rgb\settings.json)
-//!   ~/.config/rk61-rgb/profiles/<name>.json   one file per profile, "default" first
+//!   ~/.config/kludgekit/settings.json          (Windows: %APPDATA%\kludgekit\settings.json)
+//!   ~/.config/kludgekit/profiles/<name>.json   one file per profile, "default" first
+//!   ~/.config/kludgekit/layouts/*.json         extra keyboard layouts (see models.rs)
+//! Settings from before the rename (~/.config/rk61-rgb) are copied over once.
 //! Profiles from the earlier versions (~/.config/rk61-lighting/profiles.json) are imported once.
 
 use crate::json::{self, Json};
@@ -19,9 +21,41 @@ pub fn xdg_config() -> PathBuf {
 
 pub fn config_dir() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("rk61-rgb")
+        PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("kludgekit")
     } else {
-        xdg_config().join("rk61-rgb")
+        xdg_config().join("kludgekit")
+    }
+}
+
+/// Where settings lived when the app was called "RK61 Keyboard".
+fn pre_rename_dir() -> PathBuf {
+    config_dir().with_file_name("rk61-rgb")
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &target)?;
+        } else if e.file_name() != "device.lock" {
+            std::fs::copy(e.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy settings and profiles from before the rename, once. The old folder is left as it was,
+/// so going back to an older version still finds its settings.
+pub fn migrate_old_config() {
+    let (new, old) = (config_dir(), pre_rename_dir());
+    if !new.exists() && old.is_dir() {
+        let tmp = new.with_file_name("kludgekit.migrating");
+        let _ = std::fs::remove_dir_all(&tmp);
+        if copy_dir(&old, &tmp).is_ok() {
+            let _ = std::fs::rename(&tmp, &new);
+        }
     }
 }
 
@@ -271,6 +305,7 @@ fn file_name(profile: &str) -> String {
 
 impl Store {
     pub fn load() -> Store {
+        migrate_old_config();
         let dir = config_dir();
         let mut settings = Settings::default();
         if let Some(j) = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| json::parse(&t)) {
@@ -446,5 +481,30 @@ mod note_tests {
         assert!(back.keymap().is_empty());
         assert_eq!(back.note("Q"), None);
         assert_eq!(back.per_key.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    #[test]
+    fn copies_pre_rename_settings_once_and_leaves_the_old_folder() {
+        let root = std::env::temp_dir().join(format!("kk-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("rk61-rgb");
+        std::fs::create_dir_all(old.join("profiles")).unwrap();
+        std::fs::write(old.join("settings.json"), r#"{"active":"game"}"#).unwrap();
+        std::fs::write(old.join("profiles/game.json"), r#"{"name":"game"}"#).unwrap();
+        std::fs::write(old.join("device.lock"), "").unwrap();
+        // SAFETY: tests in this binary don't read XDG_CONFIG_HOME concurrently with this one.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &root) };
+        super::migrate_old_config();
+        let new = root.join("kludgekit");
+        assert_eq!(std::fs::read_to_string(new.join("profiles/game.json")).unwrap(), r#"{"name":"game"}"#);
+        assert!(!new.join("device.lock").exists());
+        assert!(old.join("settings.json").exists());
+        std::fs::write(old.join("settings.json"), "changed").unwrap();
+        super::migrate_old_config(); // second run: new folder exists, nothing copied again
+        assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), r#"{"active":"game"}"#);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

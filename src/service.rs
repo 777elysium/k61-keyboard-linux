@@ -1,4 +1,4 @@
-//! The background helper ("rk61-keyboard service"): automatic game profiles and idle dimming.
+//! The background helper ("kludgekit service"): automatic game profiles and idle dimming.
 //!
 //! Threads:
 //!   games  – polls /proc every 2 s and reports which game profile should be active
@@ -87,20 +87,23 @@ pub fn set_autostart(on: bool) {
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let mut cmd = std::process::Command::new("reg");
         if on {
-            cmd.args(["add", key, "/v", "RK61 Keyboard helper", "/t", "REG_SZ", "/f", "/d",
+            let _ = hide_window(std::process::Command::new("reg").args(["delete", key, "/v", "RK61 Keyboard helper", "/f"])).output(); // older name
+            cmd.args(["add", key, "/v", "KludgeKit helper", "/t", "REG_SZ", "/f", "/d",
                       &format!("\"{}\" service", exe.display())]);
         } else {
-            cmd.args(["delete", key, "/v", "RK61 Keyboard helper", "/f"]);
+            cmd.args(["delete", key, "/v", "KludgeKit helper", "/f"]);
         }
         let _ = hide_window(&mut cmd).output();
     } else {
         let dir = crate::store::xdg_config().join("autostart");
-        let file = dir.join("rk61-keyboard-helper.desktop");
-        let _ = std::fs::remove_file(dir.join("rk61-keyboard-idle.desktop")); // older name
+        let file = dir.join("kludgekit-helper.desktop");
+        for old in ["rk61-keyboard-helper.desktop", "rk61-keyboard-idle.desktop"] {
+            let _ = std::fs::remove_file(dir.join(old)); // older names
+        }
         if on {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&file, format!(
-                "[Desktop Entry]\nType=Application\nName=RK61 Keyboard helper\nComment=Game profiles and idle dimming for the RK61\nExec=\"{}\" service\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName=KludgeKit helper\nComment=Applies your RK keyboard profile at login; macros, game profiles and idle dimming\nExec=\"{}\" service\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
                 exe.display()));
         } else {
             let _ = std::fs::remove_file(&file);

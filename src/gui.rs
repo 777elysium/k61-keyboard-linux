@@ -3,13 +3,13 @@
 //! over channels.
 
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
-use rk61::device::Status;
-use rk61::protocol::{self, Key, MODES};
-use rk61::presets::{self, Highlights, Orientation, Rgb};
-use rk61::store::{Profile, Store, NOTE_MAX};
-use rk61::worker::{self, Cmd, Event, Worker};
-use rk61::layer::{self, TopRow};
-use rk61::{games, service};
+use kludgekit::device::Status;
+use kludgekit::protocol::{self, Key, MODES};
+use kludgekit::presets::{self, Highlights, Orientation, Rgb};
+use kludgekit::store::{Profile, Store, NOTE_MAX};
+use kludgekit::worker::{self, Cmd, Event, Worker};
+use kludgekit::layer::{self, TopRow};
+use kludgekit::{games, service};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -192,7 +192,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("RK61 Keyboard").strong());
+            ui.heading(RichText::new("KludgeKit").strong());
             ui.add_space(12.0);
             let (dot, text) = match self.status {
                 Some(Status::Ready) => (Color32::from_rgb(74, 222, 128), "Keyboard connected"),
@@ -205,7 +205,7 @@ impl App {
             ui.painter().circle_filled(r.center(), 4.5, dot);
             let l = ui.label(text);
             if self.status == Some(Status::Unsupported) {
-                l.on_hover_text(rk61::device::not_found_message());
+                l.on_hover_text(kludgekit::device::not_found_message());
             }
             if layer::SUPPORTED {
                 ui.add_space(16.0);
@@ -897,13 +897,13 @@ impl eframe::App for App {
 pub fn run() -> i32 {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RK61 Keyboard")
-            .with_app_id("rk61-lighting")
+            .with_title("KludgeKit")
+            .with_app_id("kludgekit")
             .with_inner_size([980.0, 660.0])
             .with_min_inner_size([780.0, 540.0]),
         ..Default::default()
     };
-    match eframe::run_native("RK61 Keyboard", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    match eframe::run_native("KludgeKit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Couldn't open the window: {}", e);

@@ -1,4 +1,4 @@
-//! RK61 Keyboard core: protocol, device access, profiles, game detection and the background
+//! KludgeKit core: keyboard families and layouts, protocol, device access, profiles, game detection and the background
 //! helper. The egui window lives in the binary (src/gui.rs).
 
 pub mod cli;
@@ -13,6 +13,7 @@ pub mod models;
 pub mod perm;
 pub mod presets;
 pub mod protocol;
+pub mod report;
 pub mod service;
 pub mod store;
 #[cfg(target_os = "linux")]

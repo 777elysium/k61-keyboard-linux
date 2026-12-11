@@ -1,21 +1,21 @@
 [package]
-name = "rk61-keyboard"
+name = "kludgekit"
 version = "0.1.0"
 authors = ["Elysium777"]
 edition = "2021"
 rust-version = "1.95"
-description = "Linux settings app for the Royal Kludge RK61 hot-swap RGB keyboard (USB 0c45:8016): lighting, per-key colours, key remapping and per-game profiles"
+description = "Linux app for Royal Kludge (RK) keyboards: lighting, per-key colours, key remapping, software macros and per-game profiles. Supports the RK61 (Sonix, USB 0c45:8016); detects other RK models"
 license = "MIT"
 readme = "README.md"
 keywords = ["keyboard", "rgb", "royal-kludge", "rk61", "linux"]
 categories = ["hardware-support"]
 
 [lib]
-name = "rk61"
+name = "kludgekit"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rk61-keyboard"
+name = "kludgekit"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,22 +1,24 @@
-//! Command line. `rk61-keyboard` with no arguments opens the window (see main.rs).
+//! Command line. `kludgekit` with no arguments opens the window (see main.rs).
 
 use crate::device::{self, Keyboard};
 use crate::protocol::{self, MODES};
 use crate::store::{self, Store};
 
-pub const HELP: &str = "RK61 Keyboard - settings for the Royal Kludge RK61 hot-swap RGB (0c45:8016)
+pub const HELP: &str = "KludgeKit - settings for Royal Kludge (RK) keyboards. Supported: RK61 hot-swap RGB (0c45:8016)
 
 Usage:
-  rk61-keyboard                         open the app window
-  rk61-keyboard set [--mode NAME] [--color RRGGBB] [--brightness 0-15] [--speed 0-15] [--direction 1-4]
-  rk61-keyboard off                     lights off
-  rk61-keyboard keys caps=esc ...       remap keys in the active profile ('disabled' turns a key off)
-  rk61-keyboard keys reset              every key back to normal
-  rk61-keyboard profile list | use NAME
-  rk61-keyboard games                   show which game profile would be active right now
-  rk61-keyboard modes                   list lighting effects
-  rk61-keyboard info | debug            show the detected keyboard
-  rk61-keyboard service                 background helper (game profiles, idle dimming)
+  kludgekit                             open the app window
+  kludgekit     set [--mode NAME] [--color RRGGBB] [--brightness 0-15] [--speed 0-15] [--direction 1-4]
+  kludgekit     off                     lights off
+  kludgekit     keys caps=esc ...       remap keys in the active profile ('disabled' turns a key off)
+  kludgekit     keys reset              every key back to normal
+  kludgekit     profile list | use NAME
+  kludgekit     games                   show which game profile would be active right now
+  kludgekit     modes                   list lighting effects
+  kludgekit     info | debug            show the detected keyboard
+  kludgekit     report                  details of every RK keyboard, to paste into a bug report (read-only)
+  kludgekit     layouts                 list keyboard models and where to add layout files
+  kludgekit     service                 background helper (game profiles, idle dimming)
 Options: --dry-run (print packets, send nothing)";
 
 fn key_id(name: &str) -> Option<&'static str> {
@@ -59,6 +61,22 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             0
         }
         "service" => crate::service::run(),
+        "report" => {
+            print!("{}", crate::report::build());
+            0
+        }
+        "layouts" => {
+            for m in crate::models::all() {
+                let ids: Vec<String> = m.usb.iter().map(|(v, p)| format!("{:04x}:{:04x}", v, p)).collect();
+                println!("{:<14} {:<22} {:<10} {}{}", m.id, m.name, m.family.chip(), ids.join(", "),
+                         if m.builtin { "" } else { "  (your file)" });
+            }
+            for w in crate::models::warnings() {
+                eprintln!("Problem: {}", w);
+            }
+            println!("Add layouts to {}", crate::models::user_dir().display());
+            0
+        }
         "modes" => {
             for (i, m) in MODES.iter().enumerate() {
                 let extra: Vec<&str> = [("color", m.1), ("direction", m.2)].iter().filter(|x| x.1).map(|x| x.0).collect();
@@ -71,7 +89,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
         "info" | "debug" => {
             let ifaces = device::find();
             if ifaces.is_empty() {
-                println!("No 0c45:8016 device found. Plug in the USB cable.");
+                println!("{}", device::not_found_message());
                 return 1;
             }
             for d in &ifaces {

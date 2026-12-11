@@ -218,7 +218,7 @@ impl Keyboard {
         // answer 0 even when the change works. Only give up if the keyboard never said OK.
         if !status.contains(&1) {
             return Err(format!(
-                "The keyboard didn't respond (replies: {}). Run 'rk61-keyboard debug' and share the output.",
+                "The keyboard didn't respond (replies: {}). Run 'kludgekit debug' and share the output.",
                 hex(&status)
             ));
         }

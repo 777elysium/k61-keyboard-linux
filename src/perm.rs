@@ -1,15 +1,23 @@
-//! Linux: let the app talk to the keyboard without root, by installing a udev rule once.
+//! Linux: let the app talk to RK keyboards (and type macros) without root, by installing a udev
+//! rule once. The rule text is packaging/60-kludgekit.rules, compiled in.
 
 use crate::device::{self, Status};
 use std::time::Duration;
 
-pub const RULE_PATH: &str = "/etc/udev/rules.d/60-rk61.rules";
-const OLD_RULE_PATH: &str = "/etc/udev/rules.d/99-rk61.rules";
-pub const RULE_TEXT: &str = "SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0c45\", ATTRS{idProduct}==\"8016\", MODE=\"0660\", TAG+=\"uaccess\"\n";
+pub const RULE_PATH: &str = "/etc/udev/rules.d/60-kludgekit.rules";
+/// Rules from before the rename; removed when the new one is installed so there's only one.
+const OLD_RULE_PATHS: [&str; 2] = ["/etc/udev/rules.d/60-rk61.rules", "/etc/udev/rules.d/99-rk61.rules"];
+pub const RULE_TEXT: &str = include_str!("../packaging/60-kludgekit.rules");
 
 pub fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Whether a KludgeKit rule is installed, in /etc or by a package in /usr/lib.
+pub fn rule_installed() -> bool {
+    [RULE_PATH, "/usr/lib/udev/rules.d/60-kludgekit.rules", "/lib/udev/rules.d/60-kludgekit.rules"]
+        .iter().any(|p| std::path::Path::new(p).exists())
 }
 
 /// Installs the rule with a graphical password prompt (pkexec). Returns (ok, message).
@@ -17,18 +25,19 @@ pub fn grant_access() -> (bool, String) {
     if cfg!(windows) {
         return (true, "No permission needed on Windows.".into());
     }
-    if which("pkexec").is_none() {
-        return (false, format!(
-            "No graphical password prompt (pkexec) found. In a terminal run: echo '{}' | sudo tee {} && sudo udevadm control --reload-rules && sudo udevadm trigger",
-            RULE_TEXT.trim(), RULE_PATH));
-    }
-    let tmp = std::env::temp_dir().join(format!("rk61-{}.rules", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("kludgekit-{}.rules", std::process::id()));
     if std::fs::write(&tmp, RULE_TEXT).is_err() {
         return (false, "Couldn't write a temporary file.".into());
     }
-    let script = format!(
-        "rm -f '{}' && install -m 644 '{}' '{}' && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --action=add && udevadm settle",
-        OLD_RULE_PATH, tmp.display(), RULE_PATH);
+    let reload = "udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --subsystem-match=misc --action=add && udevadm settle";
+    if which("pkexec").is_none() {
+        // Leave the file there so the command can use it.
+        return (false, format!(
+            "No graphical password prompt (pkexec) found. In a terminal run: sudo install -m 644 '{}' {} && sudo sh -c '{}'",
+            tmp.display(), RULE_PATH, reload));
+    }
+    let script = format!("rm -f {} && install -m 644 '{}' '{}' && {}",
+                         OLD_RULE_PATHS.join(" "), tmp.display(), RULE_PATH, reload);
     let r = std::process::Command::new("pkexec").args(["sh", "-c", &script]).output();
     let _ = std::fs::remove_file(&tmp);
     match r {
@@ -46,5 +55,41 @@ pub fn grant_access() -> (bool, String) {
             (false, format!("Access was not granted ({}).", if err.is_empty() { "cancelled".into() } else { err }))
         }
         Err(e) => (false, format!("Access was not granted ({}).", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RULE_TEXT;
+    use crate::family::{known_ids, sinowealth};
+
+    fn rule_ids() -> Vec<(u16, u16)> {
+        RULE_TEXT.lines().filter(|l| l.starts_with("SUBSYSTEM==\"hidraw\"")).map(|l| {
+            let get = |k: &str| {
+                let s = &l[l.find(k).unwrap() + k.len()..];
+                u16::from_str_radix(&s[..4], 16).unwrap()
+            };
+            (get("ATTRS{idVendor}==\""), get("ATTRS{idProduct}==\""))
+        }).collect()
+    }
+
+    #[test]
+    fn udev_rule_matches_exactly_the_known_rk_keyboards() {
+        let mut want: Vec<(u16, u16)> = known_ids().into_iter().map(|(v, p, _)| (v, p)).collect();
+        let mut got = rule_ids();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(!got.contains(&(sinowealth::VID, 0x0036))); // not a Glorious mouse
+    }
+
+    #[test]
+    fn udev_rule_uses_uaccess_and_a_number_before_73() {
+        for l in RULE_TEXT.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            assert!(l.contains("TAG+=\"uaccess\""), "{}", l);
+            assert!(!l.contains("0666"), "{}", l);
+        }
+        assert!(super::RULE_PATH.contains("/60-"));
+        assert!(RULE_TEXT.contains("KERNEL==\"uinput\""));
     }
 }

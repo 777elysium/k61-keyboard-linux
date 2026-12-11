@@ -39,7 +39,7 @@ pub struct Keyboard {
 }
 
 pub(crate) fn hex(buf: &[u8]) -> String {
-    let n = if std::env::var_os("RK61_FULL_DUMP").is_some() { buf.len() } else { 12 };
+    let n = if std::env::var_os("KLUDGEKIT_FULL_DUMP").is_some() { buf.len() } else { 12 };
     buf.iter().take(n).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
 }
 
