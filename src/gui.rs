@@ -871,8 +871,24 @@ impl App {
             service::sync_with_settings(&self.store);
             self.say(if auto { "Automatic switching on" } else { "Automatic switching off" }, false);
         }
-        ui.label(RichText::new("A small background helper watches for games (it starts with your computer while this is on) and goes back to the \u{2605} active profile when the game closes.")
-            .small().color(Color32::GRAY));
+        ui.add_enabled_ui(auto, |ui| {
+            let mut focus = self.store.settings.switch_on_focus;
+            let before = focus;
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut focus, false, "while the game is running");
+                ui.radio_value(&mut focus, true, "while its window has focus (KDE Plasma)")
+                    .on_hover_text("Alt-tab out and the \u{2605} active profile comes back. Uses a small KWin script that tells KludgeKit which window has focus.");
+            });
+            if focus != before {
+                self.store.settings.switch_on_focus = focus;
+                self.save();
+            }
+        });
+        ui.label(RichText::new(if self.store.settings.switch_on_focus {
+            "Macros switch the moment the window gets focus. Lighting and keys follow within a few seconds: each switch is written to the keyboard's memory, so quick alt-tabs are combined."
+        } else {
+            "A small background helper watches for games (it starts with your computer while this is on) and goes back to the \u{2605} active profile when the game closes."
+        }).small().color(Color32::GRAY));
         if cfg!(windows) {
             ui.label(RichText::new("Automatic switching currently works on Linux only.").color(WARN));
         }

@@ -444,11 +444,13 @@ pub struct Settings {
     /// Start the helper at login: it applies the profile at login and when the keyboard is
     /// plugged in, and runs macros, game switching, idle dimming and the tray icon.
     pub start_at_login: bool,
+    /// Automatic switching follows the focused window (KDE Plasma) instead of running games.
+    pub switch_on_focus: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true }
+        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true, switch_on_focus: false }
     }
 }
 
@@ -487,6 +489,7 @@ impl Store {
             settings.auto_switch = j.get("auto_switch").and_then(|v| v.boolean()).unwrap_or(false);
             settings.tray = j.get("tray").and_then(|v| v.boolean()).unwrap_or(true);
             settings.start_at_login = j.get("start_at_login").and_then(|v| v.boolean()).unwrap_or(true);
+            settings.switch_on_focus = j.get("switch_on").and_then(|v| v.str()) == Some("focused");
         }
         let mut profiles = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("profiles")) {
@@ -574,6 +577,7 @@ impl Store {
             ("auto_switch", Json::Bool(s.auto_switch)),
             ("tray", Json::Bool(s.tray)),
             ("start_at_login", Json::Bool(s.start_at_login)),
+            ("switch_on", json::s(if s.switch_on_focus { "focused" } else { "running" })),
         ]);
         write_atomic(&dir.join("settings.json"), &settings.to_string())?;
         let mut keep = Vec::new();

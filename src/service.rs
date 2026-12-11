@@ -27,7 +27,8 @@ const MIN_GAP: Duration = Duration::from_secs(5);
 const MIN_DIM_GAP: Duration = Duration::from_secs(30);
 
 enum Report {
-    Game(Option<String>), // name of the game profile that should be active
+    Game(Option<String>), // name of the game profile that should be active (running games)
+    Focus(Option<String>), // the same, from the focused window (KDE Plasma)
     Idle(bool),
     #[allow(dead_code)]
     Tray(TrayEvent),
@@ -147,7 +148,7 @@ fn games_thread(tx: mpsc::Sender<Report>) {
     let mut last: Option<Option<String>> = None;
     loop {
         let st = Store::load();
-        let now = if st.settings.auto_switch {
+        let now = if st.settings.auto_switch && !st.settings.switch_on_focus {
             games::running_game(&st.profiles, &games::scan()).map(|p| p.name.clone())
         } else {
             None
@@ -191,6 +192,8 @@ struct Todo {
     open: bool,
     quit: bool,
     choose: Option<String>,
+    /// Newest focus report, if any came in.
+    focused: Option<Option<String>>,
 }
 
 fn fold_reports(reports: Vec<Report>, game: &mut Option<String>, idle: &mut bool) -> Todo {
@@ -198,6 +201,7 @@ fn fold_reports(reports: Vec<Report>, game: &mut Option<String>, idle: &mut bool
     for r in reports {
         match r {
             Report::Game(g) => *game = g,
+            Report::Focus(g) => t.focused = Some(g),
             Report::Idle(i) => *idle = i,
             Report::Tray(TrayEvent::Open) => t.open = true,
             Report::Tray(TrayEvent::Quit) => t.quit = true,
@@ -286,6 +290,11 @@ pub fn run() -> i32 {
         spawn_restarting("idle", move || idle_thread(tx.clone()));
     }
     let macros: Arc<Mutex<Vec<Macro>>> = Arc::new(Mutex::new(Vec::new()));
+    #[cfg(target_os = "linux")]
+    {
+        let tx = tx.clone();
+        spawn_restarting("focus", move || focus_thread(tx.clone()));
+    }
     #[cfg(not(windows))]
     {
         let macros = macros.clone();
@@ -298,6 +307,7 @@ pub fn run() -> i32 {
     let mut retry_at: Option<Instant> = None;
 
     let mut game: Option<String> = None;
+    let mut focused: Option<String> = None;
     let mut idle = false;
     // Between plug-ins the keyboard shows what was last written (by the app or here), so after the
     // first write the helper only writes when its own reasons change: a game starting or stopping,
@@ -319,6 +329,9 @@ pub fn run() -> i32 {
             queued.push(r);
         }
         let todo = fold_reports(queued, &mut game, &mut idle);
+        if let Some(f) = todo.focused.clone() {
+            focused = f;
+        }
         if todo.quit {
             return 0;
         }
@@ -346,13 +359,15 @@ pub fn run() -> i32 {
             }
             return 0; // turned off in the app
         }
-        let w = wanted(&st, &game, idle);
+        // Which game profile applies: the focused window's, or a running game's, per Settings.
+        let game_now = if st.settings.auto_switch && st.settings.switch_on_focus { focused.clone() } else { game.clone() };
+        let w = wanted(&st, &game_now, idle);
         if let Ok(mut m) = macros.lock() {
             if *m != w.profile.macros {
                 *m = w.profile.macros.clone();
             }
         }
-        let new_reason = (game.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
+        let new_reason = (game_now.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
         let now_present: Vec<String> = crate::device::find().into_iter().map(|i| i.node).collect();
         let (arrived, retry_due) = plug_check(&present, &now_present, retry_at, Instant::now());
         present = now_present;
@@ -408,6 +423,36 @@ pub fn run() -> i32 {
             reason = new_reason;
         }
     }
+}
+
+// ---------------------------------------------------------------- focused window (KDE)
+
+/// While focus switching is on, keeps the KWin script loaded and reports the bound profile of
+/// each focused window (None for any other window: back to the desktop profile).
+#[cfg(target_os = "linux")]
+fn focus_thread(tx: mpsc::Sender<Report>) {
+    use std::cell::RefCell;
+    let cache: RefCell<(Instant, Store)> = RefCell::new((Instant::now(), Store::load()));
+    let store = || {
+        let mut c = cache.borrow_mut();
+        if c.0.elapsed() > Duration::from_secs(3) {
+            *c = (Instant::now(), Store::load());
+        }
+        c.1.clone()
+    };
+    let mut last: Option<Option<String>> = None;
+    crate::focus::run(
+        || { let st = store(); st.settings.auto_switch && st.settings.switch_on_focus && st.wants_service() },
+        |w| {
+            let st = store();
+            let p = crate::focus::profile_for(&st.profiles, &w, crate::focus::process_of(&w)).map(|p| p.name.clone());
+            if last.as_ref() == Some(&p) {
+                return true;
+            }
+            last = Some(p.clone());
+            tx.send(Report::Focus(p)).is_ok()
+        },
+    );
 }
 
 // ---------------------------------------------------------------- macros

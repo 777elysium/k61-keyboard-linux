@@ -6,6 +6,7 @@ pub mod cli;
 pub mod dbus;
 pub mod device;
 pub mod family;
+pub mod focus;
 pub mod games;
 pub mod hidwatch;
 pub mod json;
