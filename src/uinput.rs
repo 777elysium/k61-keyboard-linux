@@ -6,7 +6,8 @@ use crate::macros::Action;
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use crate::macros::{all_codes, Action};
+    use crate::macros::{all_codes, Action, KeySink, Played};
+    use std::sync::atomic::AtomicBool;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::raw::{c_int, c_long, c_ulong};
@@ -97,23 +98,23 @@ mod sys {
             self.file.write_all(bytes).map_err(|e| format!("typing failed: {}", e))
         }
 
-        pub fn play(&mut self, actions: &[Action]) -> Result<(), String> {
-            for a in actions {
-                match *a {
-                    Action::Down(c) | Action::Up(c) => {
-                        self.emit(EV_KEY, c, if matches!(a, Action::Down(_)) { 1 } else { 0 })?;
-                        self.emit(EV_SYN, 0, 0)?;
-                        std::thread::sleep(Duration::from_millis(6));
-                    }
-                    Action::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms as u64)),
-                }
-            }
-            Ok(())
+        /// Type the actions. Keys pressed are always released again (see macros::play_on).
+        pub fn play(&mut self, actions: &[Action], cancel: &AtomicBool) -> Result<Played, String> {
+            crate::macros::play_on(self, actions, cancel, Duration::from_millis(6))
+        }
+    }
+
+    impl KeySink for VirtualKeyboard {
+        fn key(&mut self, code: u16, down: bool) -> Result<(), String> {
+            self.emit(EV_KEY, code, if down { 1 } else { 0 })?;
+            self.emit(EV_SYN, 0, 0)
         }
     }
 
     impl Drop for VirtualKeyboard {
         fn drop(&mut self) {
+            // Destroying the device also makes the kernel release any key it still reports as
+            // down, so even a write failure that skipped our own clean-up can't leave one stuck.
             unsafe {
                 ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
             }
@@ -153,7 +154,8 @@ impl VirtualKeyboard {
     pub fn new() -> Result<Self, String> {
         Err("Macros work on Linux only for now.".into())
     }
-    pub fn play(&mut self, _actions: &[Action]) -> Result<(), String> {
+    pub fn play(&mut self, _actions: &[Action], _cancel: &std::sync::atomic::AtomicBool)
+                -> Result<crate::macros::Played, String> {
         Err("Macros work on Linux only for now.".into())
     }
 }
@@ -161,5 +163,5 @@ impl VirtualKeyboard {
 /// Type a macro script once with a fresh virtual keyboard (CLI and the window's Test button).
 pub fn play_script(script: &str) -> Result<(), String> {
     let steps = crate::macros::parse(script)?;
-    VirtualKeyboard::new()?.play(&crate::macros::actions(&steps))
+    VirtualKeyboard::new()?.play(&crate::macros::actions(&steps), &std::sync::atomic::AtomicBool::new(false)).map(|_| ())
 }

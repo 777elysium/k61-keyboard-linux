@@ -202,6 +202,69 @@ pub fn actions(steps: &[Step]) -> Vec<Action> {
     a
 }
 
+/// Something that can press and release keys: the uinput virtual keyboard, or a fake in tests.
+pub trait KeySink {
+    fn key(&mut self, code: u16, down: bool) -> Result<(), String>;
+}
+
+/// How a playback ended.
+#[derive(Debug, PartialEq)]
+pub enum Played {
+    Finished,
+    Cancelled,
+}
+
+/// Play actions on a sink. Every key this pressed is released before returning, whether the
+/// macro finished, was cancelled (`cancel` set, checked between key presses and during waits) or
+/// a key press failed halfway, so a modifier is never left held down.
+pub fn play_on(sink: &mut dyn KeySink, actions: &[Action], cancel: &std::sync::atomic::AtomicBool,
+               key_gap: std::time::Duration) -> Result<Played, String> {
+    use std::sync::atomic::Ordering;
+    let mut held: Vec<u16> = Vec::new();
+    let mut result = Ok(Played::Finished);
+    'run: for a in actions {
+        if cancel.load(Ordering::SeqCst) {
+            result = Ok(Played::Cancelled);
+            break;
+        }
+        match *a {
+            Action::Down(c) => {
+                if let Err(e) = sink.key(c, true) {
+                    result = Err(e);
+                    break;
+                }
+                held.push(c);
+                std::thread::sleep(key_gap);
+            }
+            Action::Up(c) => {
+                if let Err(e) = sink.key(c, false) {
+                    result = Err(e);
+                    break;
+                }
+                held.retain(|h| *h != c);
+                std::thread::sleep(key_gap);
+            }
+            Action::Sleep(ms) => {
+                // In small steps, so a cancel doesn't wait out a long pause.
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
+                while std::time::Instant::now() < until {
+                    if cancel.load(Ordering::SeqCst) {
+                        result = Ok(Played::Cancelled);
+                        break 'run;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10).min(until - std::time::Instant::now()));
+                }
+            }
+        }
+    }
+    // Clean-up: release anything still down, newest first. Keep trying after a failure so one bad
+    // write doesn't leave the other keys stuck.
+    for c in held.iter().rev() {
+        let _ = sink.key(*c, false);
+    }
+    result
+}
+
 /// Every key code the virtual keyboard may need to send.
 pub fn all_codes() -> Vec<u16> {
     let mut v: Vec<u16> = KEYS.iter().map(|k| k.1).chain(MODS.iter().map(|m| m.1))
@@ -330,6 +393,93 @@ mod tests {
         assert_eq!(w.feed(&[0, 0, 0x3A, 0, 0, 0, 0, 0]), Vec::<u8>::new()); // F1 isn't a trigger
         assert_eq!(trigger_name(1), "F14");
         assert_eq!(slot_for_usage(0x68), None); // F13 is never used
+    }
+
+    /// A fake keyboard that records what's held and can fail on the Nth press.
+    struct Fake {
+        down: Vec<u16>,
+        log: Vec<(u16, bool)>,
+        fail_at: Option<usize>,
+        presses: usize,
+        cancel_after: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake { down: Vec::new(), log: Vec::new(), fail_at: None, presses: 0, cancel_after: None }
+        }
+    }
+
+    impl KeySink for Fake {
+        fn key(&mut self, code: u16, down: bool) -> Result<(), String> {
+            self.presses += 1;
+            if let Some((n, flag)) = &self.cancel_after {
+                if self.presses >= *n {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            if down && self.fail_at == Some(self.presses) {
+                return Err("device went away".into());
+            }
+            self.log.push((code, down));
+            if down {
+                self.down.push(code);
+            } else {
+                self.down.retain(|c| *c != code);
+            }
+            Ok(())
+        }
+    }
+
+    const GAP: std::time::Duration = std::time::Duration::ZERO;
+
+    #[test]
+    fn modifiers_are_released_when_a_key_press_fails_mid_macro() {
+        use std::sync::atomic::AtomicBool;
+        let acts = actions(&parse("keys ctrl+c shift+f1\ntext Hi").unwrap());
+        // Fail on every possible press in turn: nothing may ever be left down.
+        for n in 1..=acts.len() {
+            let mut k = Fake::new();
+            k.fail_at = Some(n);
+            let r = play_on(&mut k, &acts, &AtomicBool::new(false), GAP);
+            assert!(k.down.is_empty(), "keys stuck after failing at press {}: {:?}", n, k.down);
+            if acts.iter().filter(|a| matches!(a, Action::Down(_))).count() > 0 && r.is_err() {
+                assert_eq!(r.unwrap_err(), "device went away");
+            }
+        }
+    }
+
+    #[test]
+    fn modifiers_are_released_when_a_macro_is_cancelled() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let acts = actions(&parse("keys ctrl+shift+t\nwait 5000\nkeys ctrl+v").unwrap());
+        for n in 1..=4 {
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut k = Fake::new();
+            k.cancel_after = Some((n, flag.clone())); // cancel right after press n (ctrl and shift are down)
+            let t = std::time::Instant::now();
+            assert_eq!(play_on(&mut k, &acts, &flag, GAP), Ok(Played::Cancelled));
+            assert!(k.down.is_empty(), "stuck after cancelling at {}: {:?}", n, k.down);
+            assert!(t.elapsed() < std::time::Duration::from_secs(1)); // didn't sit out the 5 s wait
+        }
+        // Cancelled during the wait: the second combo never starts.
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut k = Fake::new();
+        let f2 = flag.clone();
+        let h = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(100)); f2.store(true, std::sync::atomic::Ordering::SeqCst); });
+        assert_eq!(play_on(&mut k, &acts, &flag, GAP), Ok(Played::Cancelled));
+        h.join().unwrap();
+        assert!(!k.log.contains(&(47, true))); // V never pressed
+        assert!(k.down.is_empty());
+    }
+
+    #[test]
+    fn a_finished_macro_leaves_nothing_down() {
+        let mut k = Fake::new();
+        let acts = actions(&parse("keys ctrl+c shift+f1 super+alt+delete\ntext Hello, World!").unwrap());
+        assert_eq!(play_on(&mut k, &acts, &std::sync::atomic::AtomicBool::new(false), GAP), Ok(Played::Finished));
+        assert!(k.down.is_empty());
+        assert_eq!(k.log.iter().filter(|e| e.1).count(), k.log.iter().filter(|e| !e.1).count());
     }
 
     #[test]

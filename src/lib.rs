@@ -7,6 +7,7 @@ pub mod dbus;
 pub mod device;
 pub mod family;
 pub mod games;
+pub mod hidwatch;
 pub mod json;
 pub mod layer;
 pub mod macros;

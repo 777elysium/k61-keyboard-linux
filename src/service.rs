@@ -128,6 +128,21 @@ fn hide_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
 
 // ---------------------------------------------------------------- threads
 
+/// Run `f` on its own thread and start it again if it panics, so one bad moment (a surprising
+/// device reply, say) can't silently switch off macros or dimming until the next login.
+fn spawn_restarting(name: &'static str, f: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || loop {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&f));
+        match r {
+            Ok(()) => return, // finished normally (its channel closed)
+            Err(_) => {
+                eprintln!("helper: the {} thread stopped unexpectedly; restarting it", name);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+}
+
 fn games_thread(tx: mpsc::Sender<Report>) {
     let mut last: Option<Option<String>> = None;
     loop {
@@ -167,6 +182,14 @@ fn idle_thread(tx: mpsc::Sender<Report>) {
             was_idle = idle;
         }
     }
+}
+
+/// (keyboard arrived, retry due): arrived = a non-empty set of nodes that differs from the last
+/// look (plugged in, or back under new node numbers after sleep); the retry only while plugged in.
+fn plug_check(before: &[String], now: &[String], retry_at: Option<Instant>, t: Instant) -> (bool, bool) {
+    let arrived = !now.is_empty() && now != before;
+    let retry_due = !now.is_empty() && retry_at.is_some_and(|r| t >= r);
+    (arrived, retry_due)
 }
 
 /// What the keyboard should be showing.
@@ -226,16 +249,21 @@ pub fn run() -> i32 {
     };
     #[cfg(target_os = "linux")]
     let mut last_status: Option<TrayStatus> = None;
-    std::thread::spawn(move || idle_thread(tx));
+    {
+        let tx = tx.clone();
+        spawn_restarting("idle", move || idle_thread(tx.clone()));
+    }
     let macros: Arc<Mutex<Vec<Macro>>> = Arc::new(Mutex::new(Vec::new()));
     #[cfg(not(windows))]
     {
         let macros = macros.clone();
-        std::thread::spawn(move || macro_thread(macros));
+        spawn_restarting("macros", move || macro_thread(macros.clone()));
     }
-    // Whether a writable keyboard was plugged in at the last look: when one appears (at login,
-    // or plugged in later), the whole profile is written once.
-    let mut present = false;
+    // The keyboard's nodes at the last look. When they change to a non-empty set (at login,
+    // plugged in, or re-enumerated after sleep under new /dev/hidraw numbers) the whole profile is
+    // written once, with one retry a few seconds later if that write fails.
+    let mut present: Vec<String> = Vec::new();
+    let mut retry_at: Option<Instant> = None;
 
     let mut game: Option<String> = None;
     let mut idle = false;
@@ -283,22 +311,28 @@ pub fn run() -> i32 {
             }
         }
         let new_reason = (game.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
-        let now_present = !crate::device::find().is_empty();
-        if now_present && !present && crate::store::has_written() {
-            std::thread::sleep(Duration::from_millis(800)); // let a freshly plugged keyboard settle
-            // One attempt per plug-in: every write is stored in the keyboard, so no retry loop.
+        let now_present: Vec<String> = crate::device::find().into_iter().map(|i| i.node).collect();
+        let (arrived, retry_due) = plug_check(&present, &now_present, retry_at, Instant::now());
+        present = now_present;
+        if (arrived || retry_due) && crate::store::has_written() {
+            if arrived {
+                std::thread::sleep(Duration::from_millis(800)); // let a freshly plugged keyboard settle
+            }
             match apply(None, &w) {
                 Ok(()) => {
                     last_write = Instant::now();
                     shown = w;
                     reason = new_reason;
+                    retry_at = None;
                 }
-                Err(e) => eprintln!("applying the profile failed: {}", e),
+                Err(e) => {
+                    eprintln!("applying the profile failed: {}", e);
+                    // One retry per plug-in: every write is stored in the keyboard, so no loop.
+                    retry_at = if arrived { Some(Instant::now() + Duration::from_secs(3)) } else { None };
+                }
             }
-            present = true;
             continue;
         }
-        present = now_present;
         #[cfg(target_os = "linux")]
         {
             let l = &w.profile.light;
@@ -337,119 +371,87 @@ pub fn run() -> i32 {
 // ---------------------------------------------------------------- macros
 
 /// Watches the keyboard's key reports for macro keys (see macros.rs) and types the active
-/// profile's macro for that slot. One macro plays at a time; presses during playback are ignored.
+/// profile's macro for that slot. One macro plays at a time; pressing any macro key while one is
+/// playing stops it (and releases every key it was holding).
 #[cfg(not(windows))]
 fn macro_thread(current: Arc<Mutex<Vec<Macro>>>) {
     use crate::macros::TriggerWatch;
     use crate::uinput::VirtualKeyboard;
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let keyboard: Arc<Mutex<Option<VirtualKeyboard>>> = Arc::new(Mutex::new(None));
     let playing = Arc::new(AtomicBool::new(false));
-    let mut files: Vec<(std::fs::File, TriggerWatch)> = Vec::new();
-    let mut scanned = Instant::now() - Duration::from_secs(60);
-    let mut buf = [0u8; 64];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut watch = crate::hidwatch::Watch::new(crate::hidwatch::Hidraw, Duration::from_secs(3));
+    // One trigger watcher per node: each interface reports only its own keys.
+    let mut triggers: std::collections::HashMap<String, TriggerWatch> = std::collections::HashMap::new();
     loop {
-        if (files.is_empty() && scanned.elapsed() > Duration::from_secs(3)) || scanned.elapsed() > Duration::from_secs(30) {
-            files = crate::device::find().into_iter().filter_map(|i| {
-                std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */).open(&i.node).ok()
-            }).map(|f| (f, TriggerWatch::default())).collect();
-            scanned = Instant::now();
+        let mut pressed: Vec<u8> = Vec::new();
+        let polled = watch.poll(|node, report| {
+            pressed.extend(triggers.entry(node.to_string()).or_default().feed(report));
+        });
+        if polled.reopened {
+            triggers.clear(); // a replugged keyboard starts with nothing held
         }
-        let mut gone = false;
-        for (f, watch) in files.iter_mut() {
-            loop {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for slot in watch.feed(&buf[..n]) {
-                            let script = current.lock().ok()
-                                .and_then(|m| m.iter().find(|m| m.slot == slot).map(|m| m.script.clone()));
-                            let Some(script) = script else { continue };
-                            if playing.swap(true, Ordering::SeqCst) {
-                                continue;
-                            }
-                            let (keyboard, playing) = (keyboard.clone(), playing.clone());
-                            std::thread::spawn(move || {
-                                if let Err(e) = play(&keyboard, &script) {
-                                    eprintln!("macro {}: {}", slot, e);
-                                }
-                                playing.store(false, Ordering::SeqCst);
-                            });
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        gone = true; // unplugged
-                        break;
-                    }
-                }
+        for slot in pressed {
+            let script = current.lock().ok()
+                .and_then(|m| m.iter().find(|m| m.slot == slot).map(|m| m.script.clone()));
+            let Some(script) = script else { continue };
+            if playing.swap(true, Ordering::SeqCst) {
+                cancel.store(true, Ordering::SeqCst); // second press: stop the running macro
+                continue;
             }
-        }
-        if gone {
-            files.clear();
+            cancel.store(false, Ordering::SeqCst);
+            let (keyboard, playing, cancel) = (keyboard.clone(), playing.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = play(&keyboard, &script, &cancel) {
+                    eprintln!("macro {}: {}", slot, e);
+                }
+                playing.store(false, Ordering::SeqCst);
+            });
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(not(windows))]
-fn play(keyboard: &Mutex<Option<crate::uinput::VirtualKeyboard>>, script: &str) -> Result<(), String> {
+fn play(keyboard: &Mutex<Option<crate::uinput::VirtualKeyboard>>, script: &str,
+        cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     let steps = crate::macros::parse(script)?;
-    let mut k = keyboard.lock().map_err(|_| "virtual keyboard unavailable".to_string())?;
+    let mut k = keyboard.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); // survive a past panic
     if k.is_none() {
         *k = Some(crate::uinput::VirtualKeyboard::new()?);
     }
-    let r = k.as_mut().map(|k| k.play(&crate::macros::actions(&steps))).unwrap_or(Ok(()));
+    let r = k.as_mut().map(|k| k.play(&crate::macros::actions(&steps), cancel).map(|_| ())).unwrap_or(Ok(()));
     if r.is_err() {
-        *k = None; // make a fresh one next time
+        *k = None; // destroying it releases anything still down; a fresh one is made next time
     }
     r
 }
 
 // ---------------------------------------------------------------- typing activity
 
-// Linux: watch the keyboard's own key reports (hidraw), so only typing on the RK61 counts.
+// Linux: watch the keyboard's own key reports (hidraw), so only typing on the RK keyboard counts.
 #[cfg(not(windows))]
 mod sys {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use crate::hidwatch::{Hidraw, Watch};
     use std::time::{Duration, Instant};
 
     pub struct Activity {
-        files: Vec<std::fs::File>,
+        watch: Watch<Hidraw>,
         last: Instant,
-        last_scan: Instant,
     }
 
     impl Activity {
         pub fn new() -> Self {
-            let mut a = Activity { files: Vec::new(), last: Instant::now(), last_scan: Instant::now() };
-            a.rescan();
-            a
-        }
-
-        fn rescan(&mut self) {
-            self.files = crate::device::find().into_iter().filter_map(|i| {
-                std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */).open(&i.node).ok()
-            }).collect();
-            self.last_scan = Instant::now();
+            Activity { watch: Watch::new(Hidraw, Duration::from_secs(5)), last: Instant::now() }
         }
 
         pub fn idle_for(&mut self) -> Duration {
-            if self.files.is_empty() || self.last_scan.elapsed() > Duration::from_secs(30) {
-                self.rescan(); // the keyboard may have been unplugged and plugged back in
-            }
-            let mut buf = [0u8; 64];
-            for f in self.files.iter_mut() {
-                while let Ok(n) = f.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    self.last = Instant::now();
-                }
+            let mut typed = false;
+            let polled = self.watch.poll(|_, _| typed = true);
+            if typed || polled.reopened {
+                self.last = Instant::now(); // plugging the keyboard in counts as activity too
             }
             self.last.elapsed()
         }
@@ -491,5 +493,30 @@ mod sys {
                 Duration::from_millis(GetTickCount().wrapping_sub(info.dw_time) as u64)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plug_check;
+    use std::time::{Duration, Instant};
+
+    fn v(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn writes_on_login_plug_in_and_re_enumeration_only() {
+        let t = Instant::now();
+        let kb = v(&["/dev/hidraw2", "/dev/hidraw3"]);
+        assert_eq!(plug_check(&[], &kb, None, t), (true, false)); // login / plugged in
+        assert_eq!(plug_check(&kb, &kb, None, t), (false, false)); // nothing changed: no write
+        assert_eq!(plug_check(&kb, &[], None, t), (false, false)); // unplugged: nothing to write to
+        let after_sleep = v(&["/dev/hidraw4", "/dev/hidraw5"]);
+        assert_eq!(plug_check(&kb, &after_sleep, None, t), (true, false)); // re-enumerated on wake
+        let retry = Some(t + Duration::from_secs(3));
+        assert_eq!(plug_check(&kb, &kb, retry, t), (false, false)); // not yet
+        assert_eq!(plug_check(&kb, &kb, retry, t + Duration::from_secs(4)), (false, true));
+        assert_eq!(plug_check(&kb, &[], retry, t + Duration::from_secs(4)), (false, false)); // gone again
     }
 }

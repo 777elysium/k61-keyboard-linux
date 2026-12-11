@@ -61,38 +61,23 @@ pub const SUPPORTED: bool = cfg!(not(windows));
 /// `notify` is called after each change (the window uses it to repaint).
 #[cfg(not(windows))]
 pub fn watch(tx: Sender<TopRow>, notify: impl Fn() + Send + 'static) {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::Instant;
     std::thread::spawn(move || {
         let mut last = last_known();
-        let mut files: Vec<std::fs::File> = Vec::new();
-        let mut scanned = Instant::now() - Duration::from_secs(60);
+        let mut w = crate::hidwatch::Watch::new(crate::hidwatch::Hidraw, Duration::from_secs(5));
         loop {
-            if files.is_empty() || scanned.elapsed() > Duration::from_secs(30) {
-                // (re)open, in case the keyboard was unplugged; node numbers can change
-                files = crate::device::find().into_iter().filter_map(|i| {
-                    std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */).open(&i.node).ok()
-                }).collect();
-                scanned = Instant::now();
-            }
-            let mut buf = [0u8; 64];
-            for f in files.iter_mut() {
-                while let Ok(n) = f.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Some(t) = classify(&buf[..n]) {
-                        if last != Some(t) {
-                            last = Some(t);
-                            remember(t);
-                            if tx.send(t).is_err() {
-                                return;
-                            }
-                            notify();
-                        }
-                    }
+            let mut seen = None;
+            w.poll(|_, report| {
+                if let Some(t) = classify(report) {
+                    seen = Some(t);
                 }
+            });
+            if let Some(t) = seen.filter(|t| last != Some(*t)) {
+                last = Some(t);
+                remember(t);
+                if tx.send(t).is_err() {
+                    return;
+                }
+                notify();
             }
             std::thread::sleep(Duration::from_millis(40));
         }
