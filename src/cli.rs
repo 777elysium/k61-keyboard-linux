@@ -18,7 +18,8 @@ Usage:
   kludgekit keys caps=esc ...        remap keys in the active profile ('disabled' turns a key off,
                                      'macro1'..'macro7' plays a macro)
   kludgekit keys reset               every key back to normal (also clears key notes)
-  kludgekit reactive on|off [--color RRGGBB] [--fade MS]   flash pressed keys (active profile)
+  kludgekit reactive on|off [--color RRGGBB] [--fade MS] [--ripple on|off]
+                                     flash pressed keys (active profile)
   kludgekit macro list               macros in the active profile
   kludgekit macro show N             print macro N's script
   kludgekit macro set N [--name NAME] [--file FILE] [--mode once|hold|toggle] [--repeat MS]
@@ -250,6 +251,13 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                     None => return fail(format!("--color: \"{}\" isn't a colour like ffd700", c)),
                 }
             }
+            if let Some(v) = flags.get("ripple") {
+                p.reactive.ripple = match v.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return fail("--ripple takes on or off".into()),
+                };
+            }
             if let Some(f) = flags.get("fade") {
                 match f.trim_end_matches("ms").parse::<u32>() {
                     Ok(v) if (crate::reactive::FADE_MIN_MS..=crate::reactive::FADE_MAX_MS).contains(&v) => p.reactive.fade_ms = v,
@@ -261,8 +269,8 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             if let Err(e) = st.save() {
                 return fail(e);
             }
-            println!("Reactive keys in \"{}\": {} (flash {}, fade {} ms){}", active, if r.enabled { "on" } else { "off" },
-                     store::color_hex(r.color), r.fade_ms,
+            println!("Reactive keys in \"{}\": {} (flash {}, fade {} ms{}){}", active, if r.enabled { "on" } else { "off" },
+                     store::color_hex(r.color), r.fade_ms, if r.ripple { ", ripple" } else { "" },
                      if r.enabled && !mode_ok { ". Note: only works with static, custom (per-key) or off lighting." } else { "" });
             0
         }

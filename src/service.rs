@@ -616,6 +616,10 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
     let mut quiet_since = Instant::now();
+    // Gap between the 8 data pages of a frame: 2 ms (RK's own software streams a frame every
+    // ~30 ms). KLUDGEKIT_FRAME_PAGE_MS slows it down if a keyboard drops pages.
+    let page_gap = Duration::from_millis(std::env::var("KLUDGEKIT_FRAME_PAGE_MS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(2u64).clamp(1, 10));
     loop {
         let profile = on_keyboard.lock().ok().and_then(|p| p.clone());
         let Some(p) = profile else {
@@ -635,7 +639,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             let (down, up) = keys.entry(node.to_string()).or_default().feed(report);
             for u in down {
                 if let Some(led) = map.get(&u) {
-                    streamer.press(*led);
+                    streamer.press(*led, p.reactive.ripple);
                 }
             }
             for u in up {
@@ -654,7 +658,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             if kb.is_none() {
                 kb = Keyboard::open(None, false, false).ok();
             }
-            let sent = kb.as_ref().map(|k| k.send_frame(&frame).is_ok()).unwrap_or(false);
+            let sent = kb.as_ref().map(|k| k.send_frame_paced(&frame, page_gap).is_ok()).unwrap_or(false);
             if !sent {
                 kb = None;
                 streamer.reset();

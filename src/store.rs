@@ -334,6 +334,7 @@ impl Profile {
                         color: r.get("color").and_then(|v| v.str()).and_then(parse_color).unwrap_or(d.color),
                         fade_ms: r.get("fade_ms").and_then(|v| v.int()).unwrap_or(d.fade_ms as i64)
                             .clamp(crate::reactive::FADE_MIN_MS as i64, crate::reactive::FADE_MAX_MS as i64) as u32,
+                        ripple: r.get("ripple").and_then(|v| v.boolean()).unwrap_or(false),
                     },
                     None => d,
                 }
@@ -353,7 +354,7 @@ impl Profile {
             ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("reactive", json::obj(vec![
                 ("enabled", Json::Bool(self.reactive.enabled)), ("color", json::s(&color_hex(self.reactive.color))),
-                ("fade_ms", Json::Num(self.reactive.fade_ms as f64)),
+                ("fade_ms", Json::Num(self.reactive.fade_ms as f64)), ("ripple", Json::Bool(self.reactive.ripple)),
             ])),
             ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
                 ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
@@ -803,11 +804,12 @@ mod reactive_settings_tests {
     #[test]
     fn reactive_settings_round_trip_and_clamp() {
         let mut p = Profile::new("x");
-        p.reactive = crate::reactive::Settings { enabled: true, color: [1, 2, 3], fade_ms: 99_999 };
+        p.reactive = crate::reactive::Settings { enabled: true, color: [1, 2, 3], fade_ms: 99_999, ripple: true };
         let back = Profile::from_json(&p.to_json()).unwrap();
         assert!(back.reactive.enabled);
         assert_eq!(back.reactive.color, [1, 2, 3]);
         assert_eq!(back.reactive.fade_ms, crate::reactive::FADE_MAX_MS);
+        assert!(back.reactive.ripple);
         let old = Profile::from_json(&crate::json::parse(r#"{"name":"old"}"#).unwrap()).unwrap();
         assert_eq!(old.reactive, crate::reactive::Settings::default()); // older files: off
         assert_eq!(back.hardware_fingerprints(), Profile::from_json(&Profile::new("x").to_json()).unwrap().hardware_fingerprints());

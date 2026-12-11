@@ -76,12 +76,18 @@ From the command line or a desktop shortcut: `kludgekit macro play 1`.
 
 ## Reactive keys
 
-On the **Lighting** tab, turn on **Flash keys when I press them**: pressed keys light up in a
-colour you pick, stay lit while held, and fade back to their own colour (50–3000 ms). It works
+On the **Lighting** tab, turn on **Flash keys when I press them**: a pressed key jumps to the
+flash colour (white by default), stays lit while held, and fades back to its own colour (250 ms by
+default, 50–3000 ms). **Ripple** also sends a ring of light out to the neighbouring keys. It works
 with Static, Per-key colours and Off (keys light up out of darkness); the other effects are
-animated inside the keyboard and frames would hide them. It runs in the helper, which streams
-per-key frames to the keyboard only while something is fading; frames aren't stored in the
-keyboard's memory. Command line: `kludgekit reactive on --color ffd700 --fade 400`.
+animated inside the keyboard and frames would hide them.
+
+The helper reads key presses from the keyboard's own reports (so only this keyboard counts, and no
+extra permission is needed) and streams per-key frames at up to ~30 a second, only while something
+is lit or fading: nothing is sent while you're not typing. Frames aren't stored in the keyboard's
+memory. If keys flicker or show wrong colours, slow the frames down with
+`KLUDGEKIT_FRAME_PAGE_MS=4 kludgekit service`. Command line:
+`kludgekit reactive on --color ffffff --fade 250 --ripple on`.
 
 ## Game profiles
 

@@ -582,6 +582,7 @@ impl App {
                     ui.add(egui::Slider::new(&mut r.fade_ms, kludgekit::reactive::FADE_MIN_MS..=kludgekit::reactive::FADE_MAX_MS)
                         .suffix(" ms").logarithmic(true));
                 });
+                ui.checkbox(&mut r.ripple, "Ripple: a ring of light spreads to the neighbouring keys");
             });
         });
         let note = if !supported {

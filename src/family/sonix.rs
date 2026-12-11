@@ -250,6 +250,11 @@ impl Keyboard {
     /// Per-key colour frame (section 0x20), sent the way RK's software streams it:
     /// header, 8 pages, then 04 02. No "begin" and no "apply" step.
     pub fn send_frame(&self, leds: &[(u8, [u8; 3])]) -> Result<Vec<u8>, String> {
+        self.send_frame_paced(leds, Duration::from_millis(4))
+    }
+
+    /// The same, with a chosen gap between data pages (reactive lighting streams faster).
+    pub fn send_frame_paced(&self, leds: &[(u8, [u8; 3])], page_gap: Duration) -> Result<Vec<u8>, String> {
         let _lock = device_lock();
         let data = build_frame(leds);
         let mut header = [0u8; 64];
@@ -259,7 +264,7 @@ impl Keyboard {
         let mut status = vec![self.command(&header)?];
         for i in 0..FRAME_PAGES {
             self.send(&data[64 * i..64 * (i + 1)])?;
-            sleep(Duration::from_millis(4));
+            sleep(page_gap);
         }
         status.push(self.command(&[0x04, 0x02])?);
         Ok(status)

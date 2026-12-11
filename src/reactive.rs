@@ -13,23 +13,36 @@ use crate::store::Profile;
 use std::collections::HashMap;
 use std::time::Duration;
 
-pub const FADE_DEFAULT_MS: u32 = 400;
+pub const FADE_DEFAULT_MS: u32 = 250;
 pub const FADE_MIN_MS: u32 = 50;
 pub const FADE_MAX_MS: u32 = 3000;
-/// Time between frames while something is lit (a frame takes ~45 ms to send).
-pub const FRAME_GAP: Duration = Duration::from_millis(50);
+/// Time between frames while something is lit: ~30 a second, like RK's own software. A frame is
+/// ten USB transfers, so the real rate also depends on how fast the keyboard answers.
+pub const FRAME_GAP: Duration = Duration::from_millis(33);
+/// How far a ripple spreads (layout units; a key is ~42 wide) and how wide its ring is.
+const RIPPLE_REACH: f32 = 170.0;
+const RIPPLE_WIDTH: f32 = 45.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
     pub color: [u8; 3],
     pub fade_ms: u32,
+    /// A ring of light spreads from each pressed key to its neighbours.
+    pub ripple: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, color: [255, 215, 0], fade_ms: FADE_DEFAULT_MS }
+        Settings { enabled: false, color: [255, 255, 255], fade_ms: FADE_DEFAULT_MS, ripple: false }
     }
+}
+
+/// Middle of each key, by LED, in layout units.
+pub fn key_centres() -> HashMap<u8, (f32, f32)> {
+    crate::protocol::layout().iter()
+        .map(|k| (k.led, (k.x as f32 + k.w as f32 / 2.0, k.y as f32 + k.h as f32 / 2.0)))
+        .collect()
 }
 
 /// Whether reactive lighting can run over this lighting mode.
@@ -104,6 +117,8 @@ pub fn held_usages(report: &[u8]) -> Option<Vec<u8>> {
 pub struct Glow {
     level: HashMap<u8, f32>,
     held: Vec<u8>,
+    /// Rings spreading from pressed keys: (centre x, centre y, age 0..1).
+    ripples: Vec<(f32, f32, f32)>,
 }
 
 impl Glow {
@@ -116,6 +131,14 @@ impl Glow {
 
     pub fn release(&mut self, led: u8) {
         self.held.retain(|l| *l != led);
+    }
+
+    /// Start a ring spreading from a point (a pressed key's centre).
+    pub fn ripple_from(&mut self, x: f32, y: f32) {
+        self.ripples.push((x, y, 0.0));
+        if self.ripples.len() > 16 {
+            self.ripples.remove(0); // fast typing: keep the newest
+        }
     }
 
     /// Let everything go (keyboard unplugged, profile switched).
@@ -133,17 +156,43 @@ impl Glow {
             }
             *v > 0.0
         });
-        !self.level.is_empty()
+        // Rings take twice the fade time to spread out (at least 400 ms, so they're visible).
+        let ring_time = (fade.as_secs_f32() * 2.0).max(0.4);
+        let grow = dt.as_secs_f32() / ring_time;
+        self.ripples.retain_mut(|r| {
+            r.2 += grow;
+            r.2 < 1.0
+        });
+        self.active()
     }
 
     pub fn active(&self) -> bool {
-        !self.level.is_empty()
+        !self.level.is_empty() || !self.ripples.is_empty()
+    }
+
+    /// How lit a key is: its own glow, or a passing ring, whichever is brighter.
+    fn lit(&self, led: u8, centres: &HashMap<u8, (f32, f32)>) -> f32 {
+        let mut t = self.level.get(&led).copied().unwrap_or(0.0);
+        if let Some((x, y)) = centres.get(&led) {
+            for (rx, ry, age) in &self.ripples {
+                let d = ((x - rx).powi(2) + (y - ry).powi(2)).sqrt();
+                let ring = 1.0 - ((d - age * RIPPLE_REACH).abs() / RIPPLE_WIDTH);
+                if ring > 0.0 {
+                    t = t.max(ring * (1.0 - age) * 0.8);
+                }
+            }
+        }
+        t.clamp(0.0, 1.0)
     }
 
     /// The frame to show: each LED's base colour blended toward the flash colour by its glow.
     pub fn frame(&self, base: &[(u8, [u8; 3])], flash: [u8; 3]) -> Vec<(u8, [u8; 3])> {
+        self.frame_with(base, flash, &HashMap::new())
+    }
+
+    pub fn frame_with(&self, base: &[(u8, [u8; 3])], flash: [u8; 3], centres: &HashMap<u8, (f32, f32)>) -> Vec<(u8, [u8; 3])> {
         base.iter().map(|(led, c)| {
-            let t = self.level.get(led).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let t = self.lit(*led, centres);
             let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
             (*led, [mix(c[0], flash[0]), mix(c[1], flash[1]), mix(c[2], flash[2])])
         }).collect()
@@ -156,6 +205,7 @@ impl Glow {
 /// still showing a frame. Otherwise nothing is sent.
 pub struct Streamer {
     glow: Glow,
+    centres: HashMap<u8, (f32, f32)>,
     last_tick: Option<std::time::Instant>,
     last_send: Option<std::time::Instant>,
     /// What the keyboard shows from our last frame; None when it shows its own lighting.
@@ -164,13 +214,19 @@ pub struct Streamer {
 
 impl Default for Streamer {
     fn default() -> Self {
-        Streamer { glow: Glow::default(), last_tick: None, last_send: None, shown: None }
+        Streamer { glow: Glow::default(), centres: key_centres(), last_tick: None, last_send: None, shown: None }
     }
 }
 
 impl Streamer {
-    pub fn press(&mut self, led: u8) {
+    /// A key went down; with `ripple`, a ring also spreads from it.
+    pub fn press(&mut self, led: u8, ripple: bool) {
         self.glow.press(led);
+        if ripple {
+            if let Some((x, y)) = self.centres.get(&led) {
+                self.glow.ripple_from(*x, *y);
+            }
+        }
     }
     pub fn release(&mut self, led: u8) {
         self.glow.release(led);
@@ -202,7 +258,7 @@ impl Streamer {
         if !s.enabled {
             self.glow = Glow::default();
         }
-        let want = self.glow.frame(base, s.color);
+        let want = self.glow.frame_with(base, s.color, &self.centres);
         let needed = self.shown.as_ref() != Some(&want) && (self.glow.active() || self.shown.is_some());
         let due = self.last_send.map(|t| now.saturating_duration_since(t) >= FRAME_GAP).unwrap_or(true);
         if needed && due {
@@ -282,13 +338,13 @@ mod tests {
 
     #[test]
     fn streams_only_while_lit_then_restores_and_corrects_stale_colours() {
-        let s = Settings { enabled: true, color: [255, 255, 255], fade_ms: 200 };
+        let s = Settings { enabled: true, color: [255, 255, 255], fade_ms: 200, ripple: false };
         let base = vec![(1u8, [0, 0, 255]), (2u8, [0, 255, 0])];
         let t0 = std::time::Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut st = Streamer::default();
         assert_eq!(st.tick(at(0), Some(&base), &s), None); // idle: nothing sent
-        st.press(1);
+        st.press(1, false);
         let f = st.tick(at(10), Some(&base), &s).unwrap();
         assert_eq!(f[0].1, [255, 255, 255]);
         assert_eq!(st.tick(at(30), Some(&base), &s), None); // held, unchanged: no resend
@@ -301,7 +357,7 @@ mod tests {
             }
             t += 10;
         }
-        assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= 50), "rate limit"); // ~20 frames a second at most
+        assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= 33), "rate limit"); // ~30 frames a second at most
         assert_eq!(sent.last().unwrap().1, base); // last frame: the profile's own colours
         assert!(sent.last().unwrap().0 <= 40 + 200 + 60); // within the fade (plus one frame)
         assert!(st.showing_frame());
@@ -312,11 +368,30 @@ mod tests {
         assert_eq!(st.tick(at(2200), Some(&new_base), &s), None);
         // Reactive switched off: still corrects colours, but never flashes.
         let off = Settings { enabled: false, ..s.clone() };
-        st.press(2);
+        st.press(2, false);
         assert_eq!(st.tick(at(2300), Some(&new_base), &off), None);
         // Replugged: the keyboard shows its own lighting; nothing to do until a key is pressed.
         st.reset();
         assert_eq!(st.tick(at(2400), Some(&base), &s), None);
+    }
+
+    #[test]
+    fn a_ripple_spreads_to_neighbours_then_away_and_ends() {
+        let centres = key_centres();
+        let base: Vec<(u8, [u8; 3])> = crate::protocol::layout().iter().map(|k| (k.led, [0, 0, 0])).collect();
+        let fade = Duration::from_millis(250); // rings take 500 ms
+        let mut g = Glow::default();
+        let (gx, gy) = centres[&led("G")];
+        g.ripple_from(gx, gy);
+        let bright = |g: &Glow, id: &str| g.frame_with(&base, [255, 255, 255], &centres)
+            .into_iter().find(|(l, _)| *l == led(id)).unwrap().1[0];
+        g.step(Duration::from_millis(125), fade); // ring at ~42 units: next-door keys
+        assert!(bright(&g, "H") > 100 && bright(&g, "F") > 100, "neighbours lit");
+        assert_eq!(bright(&g, "Esc"), 0, "far keys dark");
+        g.step(Duration::from_millis(250), fade); // ring further out, fainter; neighbours done
+        assert!(bright(&g, "H") < bright(&g, "K") || bright(&g, "H") == 0);
+        assert!(!g.step(Duration::from_millis(200), fade)); // gone
+        assert!(g.frame_with(&base, [255, 255, 255], &centres).iter().all(|(_, c)| *c == [0, 0, 0]));
     }
 
     #[test]
