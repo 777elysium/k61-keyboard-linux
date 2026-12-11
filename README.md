@@ -125,6 +125,39 @@ Keys can be named by id or keycap label, and a whole profile file works too. **C
 colours** gives you the map of the profile you're editing. From the command line:
 `kludgekit colors export > mine.json` and `kludgekit colors import mine.json --apply`.
 
+## Importing a profile
+
+**Import** under the profile list (or `kludgekit profile import FILE`) adds a whole profile from JSON:
+
+```json
+{
+  "name": "Metroid Prime",
+  "match": { "window_class": "PrimeRecomp", "title_contains": "Metroid Prime" },
+  "lighting": {
+    "mode": "per_key",
+    "base_color": "#140905",
+    "reactive": { "enabled": true, "effect": "ripple", "color": "#39FF14", "fade_ms": 550 },
+    "keys": { "W": "#FF5A00", "LeftShift": "#FF5A00" }
+  }
+}
+```
+
+- **name** (required, up to 40 characters).
+- **match** (optional): `window_class` and/or `title_contains` (both must match when both are
+  given; case doesn't matter), `process` (a name or a list), `steam_app_id` (a number or a list).
+  Window rules work with KDE focus switching, which importing turns on.
+- **lighting**: `mode` is `per_key`, `off` or an effect (`kludgekit modes`); `base_color` fills
+  every key you don't list (required for `per_key`); optional `brightness` and `speed` (0 to 15)
+  and `direction` (0 to 3).
+- **lighting.reactive** (optional): `effect` is `flash` or `ripple`; `fade_ms` is 50 to 3000;
+  `enabled` defaults to true.
+- **lighting.keys**: key ids (`LShift`, `Caps`) or common names (`LeftShift`, `LeftCtrl`,
+  `CapsLock`, `Escape`, `KEY_W`, `KeyW`, `Digit1`, `[`). Colours are `#RRGGBB` in any case.
+
+Every problem in the file is listed at once and nothing changes until it's all valid. A profile
+with the same name is never overwritten: press **Replace it** (or add `--replace`) to update its
+lighting, colours, reactive keys and links. Its key remaps, notes and macros stay.
+
 ## Layout files
 
 Each keyboard model is described by a JSON layout file: key positions, labels, key-map slots and

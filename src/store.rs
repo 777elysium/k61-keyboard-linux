@@ -253,6 +253,39 @@ pub const MACRO_NAME_MAX: usize = 30;
 /// Longest key note, in characters.
 pub const NOTE_MAX: usize = 40;
 
+/// Switch to a profile when the focused window matches (KDE focus switching). Empty parts match
+/// anything; a rule always has at least one part.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct WindowRule {
+    /// The window class (KWin's resourceClass), compared without regard to case.
+    pub class: String,
+    /// Text the window title contains, without regard to case.
+    pub title_contains: String,
+}
+
+impl WindowRule {
+    pub fn is_empty(&self) -> bool {
+        self.class.trim().is_empty() && self.title_contains.trim().is_empty()
+    }
+
+    pub fn matches(&self, class: &str, title: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let c = self.class.trim();
+        let t = self.title_contains.trim().to_lowercase();
+        (c.is_empty() || class.trim().eq_ignore_ascii_case(c)) && (t.is_empty() || title.to_lowercase().contains(&t))
+    }
+
+    pub fn describe(&self) -> String {
+        match (self.class.trim(), self.title_contains.trim()) {
+            (c, "") => format!("window class \u{201c}{}\u{201d}", c),
+            ("", t) => format!("title contains \u{201c}{}\u{201d}", t),
+            (c, t) => format!("window class \u{201c}{}\u{201d} and title contains \u{201c}{}\u{201d}", c, t),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -270,16 +303,27 @@ pub struct Profile {
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
+    /// Switch to this profile when the focused window matches one of these (KDE).
+    pub windows: Vec<WindowRule>,
 }
 
 impl Profile {
     pub fn new(name: &str) -> Profile {
         Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
-                  notes: Vec::new(), macros: Vec::new(), reactive: Default::default(), processes: Vec::new(), steam_ids: Vec::new() }
+                  notes: Vec::new(), macros: Vec::new(), reactive: Default::default(), processes: Vec::new(), steam_ids: Vec::new(),
+                  windows: Vec::new() }
     }
 
     pub fn is_bound(&self) -> bool {
-        !self.processes.is_empty() || !self.steam_ids.is_empty()
+        !self.processes.is_empty() || !self.steam_ids.is_empty() || !self.windows.is_empty()
+    }
+
+    /// Every link, for lists: "soh.exe, steam:2694490, window class “x”".
+    pub fn links(&self) -> Vec<String> {
+        self.processes.iter().cloned()
+            .chain(self.steam_ids.iter().map(|s| format!("steam:{}", s)))
+            .chain(self.windows.iter().map(|w| w.describe()))
+            .collect()
     }
 
     pub fn from_json(j: &Json) -> Option<Profile> {
@@ -359,6 +403,13 @@ impl Profile {
             },
             processes: list("process"),
             steam_ids: list("steam_app_id"),
+            windows: match j.get("bind").and_then(|b| b.get("windows")) {
+                Some(Json::Arr(items)) => items.iter().map(|w| WindowRule {
+                    class: w.get("window_class").and_then(|v| v.str()).unwrap_or("").trim().to_string(),
+                    title_contains: w.get("title_contains").and_then(|v| v.str()).unwrap_or("").trim().to_string(),
+                }).filter(|w| !w.is_empty()).collect(),
+                _ => Vec::new(),
+            },
         })
     }
 
@@ -378,7 +429,12 @@ impl Profile {
                 ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
                 ("mode", json::s(m.mode.id())), ("repeat_ms", Json::Num(m.repeat_ms as f64)),
             ])).collect())),
-            ("bind", json::obj(vec![("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids))])),
+            ("bind", json::obj(vec![
+                ("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids)),
+                ("windows", Json::Arr(self.windows.iter().map(|w| json::obj(vec![
+                    ("window_class", json::s(&w.class)), ("title_contains", json::s(&w.title_contains)),
+                ])).collect())),
+            ])),
         ])
     }
 

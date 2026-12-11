@@ -27,6 +27,7 @@ Usage:
   kludgekit macro clear N
   kludgekit macro play N [--delay SECONDS]   type macro N now (for desktop shortcuts and testing)
   kludgekit profile list | use NAME
+  kludgekit profile import FILE|- [--replace] [--apply]   add a profile from JSON (see README)
   kludgekit games                    show which game profile would be active right now
   kludgekit info | debug             show the detected keyboard
   kludgekit report                   details of every RK keyboard, for bug reports (read-only)
@@ -136,7 +137,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             match words.get(1).map(|s| s.as_str()) {
                 Some("list") | None => {
                     for p in &st.profiles {
-                        let bind = if p.is_bound() { format!("  [{}]", [p.processes.join(", "), p.steam_ids.iter().map(|s| format!("steam:{}", s)).collect::<Vec<_>>().join(", ")].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ")) } else { String::new() };
+                        let bind = if p.is_bound() { format!("  [{}]", p.links().join("; ")) } else { String::new() };
                         println!("{}{}{}", if p.name == st.settings.active { "* " } else { "  " }, p.name, bind);
                     }
                     0
@@ -156,7 +157,47 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                     println!("Switched to \"{}\"", p.name);
                     0
                 }
-                Some(other) => fail(format!("unknown profile command '{}'", other)),
+                Some("import") => {
+                    let text = match read_input(words.get(2)) {
+                        Ok(t) => t,
+                        Err(e) => return fail(e),
+                    };
+                    let imported = match crate::import::parse(&text) {
+                        Ok(i) => i,
+                        Err(e) => {
+                            eprintln!("Nothing was imported:");
+                            for line in e.lines() {
+                                eprintln!("  - {}", line);
+                            }
+                            return 1;
+                        }
+                    };
+                    let (i, notes) = match crate::import::add(&mut st, imported, flags.contains_key("replace")) {
+                        Ok(r) => r,
+                        Err(e) => return fail(e),
+                    };
+                    let p = st.profiles[i].clone();
+                    if flags.contains_key("apply") {
+                        let r = device::exclusive(|| open().and_then(|kb| {
+                            kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
+                            kb.set_keymap(&p.keymap())
+                        }));
+                        if let Err(e) = r {
+                            return fail(format!("{} (the profile wasn't saved)", e));
+                        }
+                        st.settings.active = p.name.clone();
+                    }
+                    if let Err(e) = st.save() {
+                        return fail(e);
+                    }
+                    crate::service::sync_with_settings(&st);
+                    println!("Imported \"{}\"{}.", p.name, if flags.contains_key("apply") { " and sent it to the keyboard" } else { "" });
+                    for n in notes {
+                        println!("  {}", n);
+                    }
+                    0
+                }
+                Some(other) => fail(format!("unknown profile command '{}' (list, use, import)", other)),
             }
         }
         "set" | "off" => {

@@ -53,6 +53,8 @@ enum Dialog {
     New(String),
     Rename(String),
     Delete,
+    /// Import a profile from JSON: the text, the last problem, and whether the name is taken.
+    Import { text: String, error: String, taken: bool },
 }
 
 struct App {
@@ -409,6 +411,9 @@ impl App {
             if ui.add_enabled(!is_default, egui::Button::new("Delete")).clicked() {
                 self.dialog = Dialog::Delete;
             }
+            if ui.button("Import").on_hover_text("Add a profile from JSON: name, match rules, lighting and key colours").clicked() {
+                self.dialog = Dialog::Import { text: String::new(), error: String::new(), taken: false };
+            }
         });
         let active = self.profile().name == self.store.settings.active;
         if ui.add_enabled(!self.busy && !active, egui::Button::new("Use this profile").min_size(vec2(ui.available_width(), 28.0))).clicked() {
@@ -420,8 +425,12 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let mut action: Option<(String, String)> = None; // (kind, name)
+        if matches!(self.dialog, Dialog::Import { .. }) {
+            self.import_dialog(ctx);
+            return;
+        }
         let kind = match &self.dialog {
-            Dialog::None => return,
+            Dialog::None | Dialog::Import { .. } => return,
             Dialog::New(_) => 0,
             Dialog::Rename(_) => 1,
             Dialog::Delete => 2,
@@ -474,6 +483,7 @@ impl App {
                         p.name = name.clone();
                         p.processes.clear();
                         p.steam_ids.clear();
+                        p.windows.clear();
                         self.store.profiles.push(p);
                         self.sel = self.store.profiles.len() - 1;
                         self.load_bind_text();
@@ -512,6 +522,75 @@ impl App {
                     } else {
                         self.say(format!("Deleted \u{201c}{}\u{201d}", removed.name), false);
                     }
+                    close = true;
+                }
+            }
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Dialog::Import { text, error, taken } = &mut self.dialog else { return };
+        let mut action = None; // Some(replace)
+        let mut close = false;
+        egui::Window::new("Import profile").collapsible(false).resizable(true).default_width(560.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(RichText::new("Paste a profile as JSON. Keys you don't list get lighting.base_color; names like LeftShift, \
+                                        CapsLock or KEY_W work. \"match\" links it to a game window (window_class, title_contains), \
+                                        program (process) or Steam game (steam_app_id).").small().color(Color32::GRAY));
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(14)
+                        .desired_width(f32::INFINITY).hint_text(r##"{"name": "My game", "lighting": {"mode": "per_key", "base_color": "#140905", "keys": {"W": "#FF5A00"}}}"##));
+                });
+                if !error.is_empty() {
+                    egui::ScrollArea::vertical().id_salt("import-errors").max_height(140.0).show(ui, |ui| {
+                        for line in error.lines() {
+                            ui.label(RichText::new(format!("\u{2022} {}", line)).color(Color32::from_rgb(248, 113, 113)));
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Import")).clicked() {
+                        action = Some(false);
+                    }
+                    if *taken && ui.button("Replace it").on_hover_text("Replaces its lighting, colours, reactive keys and links. Key remaps, notes and macros stay.").clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(replace) = action {
+            let text = text.clone();
+            let mut store = self.store.clone();
+            let result = kludgekit::import::parse(&text).and_then(|i| kludgekit::import::add(&mut store, i, replace));
+            match result {
+                Err(e) => {
+                    if let Dialog::Import { error, taken, .. } = &mut self.dialog {
+                        *taken = e.contains("already exists");
+                        *error = e;
+                    }
+                }
+                Ok((i, notes)) => {
+                    self.store = store;
+                    if !self.save() {
+                        self.reload_from_disk(); // show what's saved; the dialog stays open to try again
+                        return;
+                    }
+                    self.sel = i;
+                    self.remap_key = None;
+                    self.load_bind_text();
+                    service::sync_with_settings(&self.store);
+                    let name = self.profile().name.clone();
+                    let mut msg = format!("Imported \u{201c}{}\u{201d}. Double-click it to send it to the keyboard.", name);
+                    for n in notes {
+                        msg.push(' ');
+                        msg.push_str(&n);
+                    }
+                    self.say(msg, false);
                     close = true;
                 }
             }
@@ -1086,6 +1165,28 @@ impl App {
             self.store.profiles[sel].processes = split(&self.proc_text);
             self.store.profiles[sel].steam_ids = split(&self.steam_text);
             self.save();
+        }
+        let windows = self.profile().windows.clone();
+        if !windows.is_empty() {
+            ui.add_space(8.0);
+            ui.label("Window rules (from an imported profile; used when switching by the focused window)");
+            let mut remove = None;
+            for (i, w) in windows.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("\u{2022} {}", w.describe()));
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                let sel = self.sel;
+                self.store.profiles[sel].windows.remove(i);
+                self.save();
+            }
+            if !self.store.settings.switch_on_focus {
+                ui.label(RichText::new("These only work with \u{201c}while its window has focus\u{201d} above.").small().color(WARN));
+            }
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Program names are matched against running processes, including Windows .exe names under Proton. The Steam AppID is the number in the game's store page address.")

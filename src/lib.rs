@@ -9,6 +9,7 @@ pub mod family;
 pub mod focus;
 pub mod games;
 pub mod hidwatch;
+pub mod import;
 pub mod json;
 pub mod layer;
 pub mod macros;

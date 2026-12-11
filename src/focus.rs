@@ -53,6 +53,9 @@ pub struct Window {
 /// under Proton/Wine, Steam ID) or by its window class ("pathofexile.exe", "steam_app_2694490",
 /// "soh").
 pub fn profile_for<'a>(profiles: &'a [Profile], w: &Window, process: Option<Proc>) -> Option<&'a Profile> {
+    if w.class.trim().is_empty() && w.caption.trim().is_empty() {
+        return None;
+    }
     let class = w.class.trim().to_lowercase();
     let mut cands: Vec<Proc> = process.into_iter().collect();
     if !class.is_empty() {
@@ -71,10 +74,8 @@ pub fn profile_for<'a>(profiles: &'a [Profile], w: &Window, process: Option<Proc
         }
         cands.push(Proc { names, steam });
     }
-    if cands.is_empty() {
-        return None;
-    }
-    profiles.iter().filter(|p| p.is_bound()).find(|p| games::matches(p, &cands))
+    profiles.iter().filter(|p| p.is_bound())
+        .find(|p| p.windows.iter().any(|r| r.matches(&w.class, &w.caption)) || (!cands.is_empty() && games::matches(p, &cands)))
 }
 
 // ---------------------------------------------------------------- status for the window
@@ -354,6 +355,26 @@ mod tests {
         assert!(profile_for(&by_title, &titled, None).is_some()); // linked by the game's name
         assert_eq!(name(&win("", 0), None), None); // no window focused
         assert_eq!(name(&win("steam_app_", 0), None), None);
+    }
+
+    #[test]
+    fn window_rules_match_class_and_title() {
+        let mut p = Profile::new("Metroid Prime");
+        p.windows.push(crate::store::WindowRule { class: "PrimeRecomp".into(), title_contains: "Metroid Prime".into() });
+        let mut t = Profile::new("Any title");
+        t.windows.push(crate::store::WindowRule { class: String::new(), title_contains: "dolphin".into() });
+        let profiles = vec![Profile::new("default"), p, t];
+        let pick = |class: &str, title: &str| profile_for(&profiles, &Window { class: class.into(), caption: title.into(), pid: 0 }, None)
+            .map(|p| p.name.clone());
+        assert_eq!(pick("primerecomp", "Metroid Prime Recompiled").as_deref(), Some("Metroid Prime")); // class ignores case
+        assert_eq!(pick("primerecomp", "Settings"), None); // both parts must match
+        assert_eq!(pick("org.dolphin-emu.dolphin", "Dolphin 2412").as_deref(), Some("Any title"));
+        assert_eq!(pick("", "Dolphin"), Some("Any title".into())); // a title alone is enough for a title rule
+        assert_eq!(pick("", ""), None);
+        // saved and loaded
+        let back = Profile::from_json(&profiles[1].to_json()).unwrap();
+        assert_eq!(back.windows, profiles[1].windows);
+        assert!(back.is_bound());
     }
 
     #[test]
