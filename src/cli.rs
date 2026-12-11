@@ -28,6 +28,7 @@ Usage:
   kludgekit games                    show which game profile would be active right now
   kludgekit info | debug             show the detected keyboard
   kludgekit report                   details of every RK keyboard, for bug reports (read-only)
+  kludgekit frame-test [--color RRGGBB]  test: send ONE per-key frame (for reactive effects research)
   kludgekit layouts                  keyboard models and where to add layout files
   kludgekit service                  the background helper (started at login by the app)
 Options: --dry-run (print packets, send nothing)";
@@ -232,6 +233,24 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             0
         }
         "macro" | "macros" => macro_cmd(words, flags),
+        "frame-test" => {
+            // One per-key colour frame (section 0x20), the kind RK's software streams for animated
+            // lighting. Reactive key effects need many of these a second, which is only safe if a
+            // frame is NOT stored in the keyboard's memory. This sends exactly one to find out.
+            let colour = flags.get("color").and_then(|c| store::parse_color(c)).unwrap_or([0, 255, 0]);
+            let leds: Vec<(u8, [u8; 3])> = protocol::layout().iter().map(|k| (k.led, colour)).collect();
+            match open().and_then(|kb| kb.send_frame(&leds)) {
+                Ok(status) => {
+                    println!("Sent one frame (keyboard replies: {}).", status.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "));
+                    println!("Please check two things and report back:");
+                    println!("  1. Did every key change to {} right away?", store::color_hex(colour));
+                    println!("  2. Unplug the keyboard and plug it back in. Is it back to your normal lighting (good),");
+                    println!("     or does it still show {} (the frame was saved, so streaming isn't safe)?", store::color_hex(colour));
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
         "colors" | "colours" => colors_cmd(words, flags, dry),
         other => {
             eprintln!("Unknown command '{}'.\n\n{}", other, HELP);

@@ -1219,6 +1219,8 @@ impl App {
             self.save();
             service::sync_with_settings(&self.store);
         }
+        ui.label(RichText::new("You can close this window: the helper keeps running macros, game switching and dimming in the background. \
+                                Open the window again from the tray icon or your app menu.").small().color(Color32::GRAY));
     }
 
 }
