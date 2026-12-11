@@ -1,41 +1,93 @@
-# RK61 Keyboard
+# KludgeKit
 
-A Linux settings app for the **Royal Kludge RK61 hot-swap RGB** keyboard (USB ID `0c45:8016`):
-lighting effects, per-key colours with one-click presets, key remapping, per-game profiles with
-automatic switching, idle dimming, a top-row (1–0 / F1–F12) indicator and a tray icon.
+A Linux app for **Royal Kludge (RK) keyboards**: lighting effects, per-key colours with presets
+and exact hex/JSON colour maps, key remapping, software macros, per-game profiles with automatic
+switching, idle dimming, a top-row (1–0 / F1–F12) indicator, a tray icon and a command line.
+It starts with your session and applies your profile at login and whenever the keyboard is
+plugged in.
 
 > **Independent project.** Not made by, affiliated with or endorsed by Royal Kludge. It contains no
 > proprietary binaries, firmware or code from Royal Kludge. The keyboard protocol was worked out by
 > observing how the official software talks to the keyboard, and is documented in
 > [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-**Check your keyboard:** with the keyboard plugged in by cable, run `lsusb` and look for `0c45:8016`.
-Other RK61 versions (the older `258a:xxxx` model and the newer wireless one) use different chips and won't work.
+## Supported keyboards
+
+| Keyboard | USB ID | Chip | Status |
+|---|---|---|---|
+| RK61 hot-swap RGB | `0c45:8016` | Sonix | **Supported**: everything above |
+| Most other RK models (RK61 older version, RK68, RK84, RK100, …) | `258a:xxxx` | Sinowealth | **Detected**, can't change settings yet |
+
+Check yours: plug the keyboard in by cable and run `lsusb`. If it's an RK keyboard KludgeKit
+doesn't support yet, run `kludgekit report` and attach the output to an issue. It reads device
+listings only and sends nothing to the keyboard. Support is added model by model: a layout file
+(see below) plus a test by someone who owns the keyboard.
 
 ## Quick start (prebuilt)
 
 Download from the [Releases page](../../releases/latest), then either:
 
-- **AppImage:** `chmod +x RK61-Keyboard-x86_64.AppImage` and double-click it, or
-- **Binary:** extract `rk61-keyboard-<version>-linux-x86_64.tar.gz` and run `./rk61-keyboard`.
+- **AppImage:** `chmod +x KludgeKit-x86_64.AppImage` and double-click it, or
+- **Binary:** extract `kludgekit-<version>-linux-x86_64.tar.gz` and run `sh install.sh`
+  (adds KludgeKit to your app menu), or just `./kludgekit`.
 
 The first time, click **Allow access** in the app, or install the udev rule yourself (below).
 
+Coming from **RK61 Keyboard** (the old name)? Your settings and profiles are copied from
+`~/.config/rk61-rgb/` the first time KludgeKit starts, and the old menu entry and autostart entry
+are replaced.
+
 ## udev rule
 
-The app needs permission to talk to the keyboard without root. The rule is in
-[`packaging/60-rk61.rules`](packaging/60-rk61.rules):
-
-```
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8016", MODE="0660", TAG+="uaccess"
-```
-
-Install it and reload, then unplug and replug the keyboard:
+KludgeKit needs permission to talk to the keyboard (and to type macros) without root. The rule is
+[`packaging/60-kludgekit.rules`](packaging/60-kludgekit.rules). It covers the RK61 (`0c45:8016`),
+each product ID RK's own software lists for its `258a` keyboards (one by one, so other brands'
+devices using the same chip maker are left alone), and `/dev/uinput` for macros. It uses
+`TAG+="uaccess"`, which grants access to whoever is logged in at the computer, with no group
+membership and no world-writable `MODE`.
 
 ```sh
-sudo cp packaging/60-rk61.rules /etc/udev/rules.d/
+sudo cp packaging/60-kludgekit.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+
+Unplug and replug the keyboard afterwards. The file must keep a number below 73: `uaccess` is
+applied by systemd's `73-seat-late.rules`, so a `99-` rule would be ignored. Distribution packages
+should install it to `/usr/lib/udev/rules.d/`.
+
+## Macros
+
+Macros type text and key combinations: `text gg wp`, `keys ctrl+shift+t`, `wait 200`, one step
+per line. Write or record them on the **Macros** tab (7 per profile), then give a key
+"Macro 1"–"Macro 7" on the **Keys** tab and press **Apply keys**.
+
+How it works: the macro key is remapped in the keyboard to a spare function key (F14–F19 or F24),
+and the KludgeKit helper types the macro through a virtual keyboard. So macros work while the
+helper runs on this computer (it starts at login), not on another computer or before you log in.
+F13 and F20–F23 are never used, because the standard Linux keymap uses them for opening Settings,
+muting the microphone and the touchpad. Text is typed as on a US keyboard layout.
+
+From the command line or a desktop shortcut: `kludgekit macro play 1`.
+
+## Exact colours
+
+On **Per-key colours**, type or paste a hex code (`#ff8800`, `ff8800` or `#f80`) next to the
+paint colour, or open **Exact colours** and paste a colour map:
+
+```json
+{"Esc": "#ff0000", "Q": "#00ff88", "Space": [0, 128, 255]}
+```
+
+Keys can be named by id or keycap label, and a whole profile file works too. **Copy current
+colours** gives you the map of the profile you're editing. From the command line:
+`kludgekit colors export > mine.json` and `kludgekit colors import mine.json --apply`.
+
+## Layout files
+
+Each keyboard model is described by a JSON layout file: key positions, labels, key-map slots and
+LED numbers. The built-in ones are in [`layouts/`](layouts/). To work on a new model, put a file in
+`~/.config/kludgekit/layouts/` and check it with `kludgekit layouts`. A file there can add a model
+but never replaces a built-in one.
 
 ## Build from source
 
@@ -46,28 +98,31 @@ Needs [Rust](https://rustup.rs) (1.95 or newer) and a C linker:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source ~/.cargo/env
 git clone https://github.com/777elysium/k61-keyboard-linux
 cd k61-keyboard-linux
-sh install.sh      # builds, installs to ~/.local/bin and adds "RK61 Keyboard" to your app menu
+sh install.sh      # builds, installs to ~/.local/bin and adds KludgeKit to your app menu
 ```
 
 On immutable distributions (Bazzite, Silverblue and similar), run those steps inside a Distrobox
-container (`distrobox create -n rk61-build -i registry.fedoraproject.org/fedora:latest && distrobox enter rk61-build`).
+container (`distrobox create -n kk-build -i registry.fedoraproject.org/fedora:latest && distrobox enter kk-build`).
 Your home folder is shared, so the app installs for your normal desktop.
 
-Other build commands: `cargo test` runs the protocol tests, and `sh build-appimage.sh` builds the AppImage.
+Other build commands: `cargo test` runs the tests (including golden tests that pin the exact bytes
+sent to the RK61), and `sh build-appimage.sh` builds the AppImage.
 
 ## Good to know
 
-- A small keyboard icon in the system tray shows the background helper is running. Click it to open
-  the app, right-click to switch profiles. Turn it off in **Settings**. On GNOME it needs the
+- **Start with the computer** (Settings, on by default) runs the helper at login. It applies your
+  profile at login and when the keyboard is plugged in, and runs macros, game switching, idle
+  dimming and the tray icon. It only starts writing at login once you've applied something from
+  KludgeKit, so a fresh install never changes lighting you haven't chosen. Desktops without XDG
+  autostart (i3, sway, Hyprland): add `exec kludgekit service` to your config.
+- The tray icon: click to open the app, right-click to switch profiles. On GNOME it needs the
   AppIndicator extension (already included on Bazzite).
-- Settings and profiles live in `~/.config/rk61-rgb/` (profiles are plain JSON in `profiles/`).
-- Game switching and idle dimming use a small background helper that starts with your session
-  while either feature is on.
+- Settings and profiles live in `~/.config/kludgekit/` (profiles are plain JSON in `profiles/`).
 - Every lighting change is saved in the keyboard's memory, so the app avoids rapid writes: only on
-  Apply, when a game starts or stops, or when idle dimming kicks in.
+  Apply, at login or plug-in, when a game starts or stops, or when idle dimming kicks in.
 - The app never sends firmware commands. Keys acting up? **Keys → Reset all keys**. Full factory
   reset: hold Fn + Space for 3 seconds.
-- Command line: `rk61-keyboard --help`.
+- Command line: `kludgekit --help`.
 
 ## License
 

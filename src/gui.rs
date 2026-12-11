@@ -899,8 +899,9 @@ impl App {
         }
         if let Err(e) = kludgekit::perm::uinput_access() {
             ui.horizontal(|ui| {
+                let fixable = e.contains("permission"); // a missing kernel module isn't something the rule fixes
                 ui.colored_label(WARN, e);
-                if cfg!(target_os = "linux") && ui.add_enabled(!self.busy, egui::Button::new("Allow access")).clicked() {
+                if fixable && ui.add_enabled(!self.busy, egui::Button::new("Allow access")).clicked() {
                     self.send(Cmd::Grant, "Waiting for your password\u{2026}");
                 }
             });
