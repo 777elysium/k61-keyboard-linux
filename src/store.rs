@@ -19,7 +19,21 @@ pub fn xdg_config() -> PathBuf {
         .unwrap_or_else(|| home().join(".config"))
 }
 
+/// The layout being simulated (KLUDGEKIT_SIMULATE=<layout id>): no keyboard is touched, and
+/// settings live in their own folder so nothing real changes.
+pub fn simulating() -> Option<String> {
+    std::env::var("KLUDGEKIT_SIMULATE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn config_dir() -> PathBuf {
+    match simulating() {
+        Some(id) => real_config_dir().join("simulated").join(file_name(&id)),
+        None => real_config_dir(),
+    }
+}
+
+/// The settings folder outside simulation (user layout files live here in both).
+pub fn real_config_dir() -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("kludgekit")
     } else {
@@ -29,7 +43,7 @@ pub fn config_dir() -> PathBuf {
 
 /// Where settings lived when the app was called "RK61 Keyboard".
 fn pre_rename_dir() -> PathBuf {
-    config_dir().with_file_name("rk61-rgb")
+    real_config_dir().with_file_name("rk61-rgb")
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -85,6 +99,9 @@ pub fn mark_written() {
 /// Copy settings and profiles from before the rename, once. The old folder is left as it was,
 /// so going back to an older version still finds its settings.
 pub fn migrate_old_config() {
+    if simulating().is_some() {
+        return;
+    }
     let (new, old) = (config_dir(), pre_rename_dir());
     if !new.exists() && old.is_dir() {
         let tmp = new.with_file_name("kludgekit.migrating");
@@ -130,20 +147,36 @@ pub fn color_hex(c: [u8; 3]) -> String {
 
 // ---------------------------------------------------------------- profile
 
+/// Effects the helper draws on this computer, frame by frame (render loop in service.rs).
+/// The keyboard shows the per-key colours underneath them.
+pub const SOFTWARE_MODES: [&str; 3] = ["fire", "audio", "openrgb"];
+
+pub fn is_software(mode: &str) -> bool {
+    SOFTWARE_MODES.contains(&mode)
+}
+
+/// Lighting that uses the per-key colours as its resting colours.
+pub fn uses_per_key(mode: &str) -> bool {
+    mode == "custom" || is_software(mode)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LightSettings {
-    pub mode: String, // a built-in effect name, "custom" (per-key colours) or "off"
+    pub mode: String, // a built-in effect name, "custom" (per-key colours), "off" or a software effect
     pub color: [u8; 3],
     pub random: bool,
     pub brightness: u8,
     pub speed: u8,
     pub direction: u8,
+    /// OpenRGB mode: the controller (by name) and zone (empty = the whole device) to copy.
+    pub openrgb_controller: String,
+    pub openrgb_zone: String,
 }
 
 impl Default for LightSettings {
     fn default() -> Self {
         LightSettings { mode: "static".into(), color: [0x6c, 0x8c, 0xff], random: false,
-                        brightness: 15, speed: 10, direction: 0 }
+                        brightness: 15, speed: 10, direction: 0, openrgb_controller: String::new(), openrgb_zone: String::new() }
     }
 }
 
@@ -158,6 +191,8 @@ impl LightSettings {
             brightness: j.get("brightness").and_then(|v| v.int()).unwrap_or(15).clamp(0, 15) as u8,
             speed: j.get("speed").and_then(|v| v.int()).unwrap_or(10).clamp(0, 15) as u8,
             direction: j.get("direction").and_then(|v| v.int()).unwrap_or(0).clamp(0, 3) as u8,
+            openrgb_controller: j.get("openrgb").and_then(|o| o.get("controller")).and_then(|v| v.str()).unwrap_or("").to_string(),
+            openrgb_zone: j.get("openrgb").and_then(|o| o.get("zone")).and_then(|v| v.str()).unwrap_or("").to_string(),
         }
     }
     pub fn to_json(&self) -> Json {
@@ -168,6 +203,7 @@ impl LightSettings {
             ("brightness", json::n(self.brightness as i64)),
             ("speed", json::n(self.speed as i64)),
             ("direction", json::n(self.direction as i64)),
+            ("openrgb", json::obj(vec![("controller", json::s(&self.openrgb_controller)), ("zone", json::s(&self.openrgb_zone))])),
         ])
     }
     pub fn to_light(&self) -> Light {
@@ -300,6 +336,9 @@ pub struct Profile {
     pub macros: Vec<Macro>,
     /// Pressed keys flash a colour and fade back (run by the helper; see reactive.rs).
     pub reactive: crate::reactive::Settings,
+    /// Per-key reactive settings: Some(colour) flashes that colour instead of the profile's,
+    /// None means the key doesn't trigger. Keys not listed use the profile's.
+    pub reactive_keys: Vec<(String, Option<[u8; 3]>)>,
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
@@ -310,8 +349,8 @@ pub struct Profile {
 impl Profile {
     pub fn new(name: &str) -> Profile {
         Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
-                  notes: Vec::new(), macros: Vec::new(), reactive: Default::default(), processes: Vec::new(), steam_ids: Vec::new(),
-                  windows: Vec::new() }
+                  notes: Vec::new(), macros: Vec::new(), reactive: Default::default(), reactive_keys: Vec::new(), processes: Vec::new(),
+                  steam_ids: Vec::new(), windows: Vec::new() }
     }
 
     pub fn is_bound(&self) -> bool {
@@ -401,6 +440,22 @@ impl Profile {
                     None => d,
                 }
             },
+            reactive_keys: {
+                let mut v: Vec<(String, Option<[u8; 3]>)> = Vec::new();
+                for (id, c) in j.get("reactive").and_then(|r| r.get("keys")).map(|k| k.obj()).unwrap_or(&[]) {
+                    let Some(k) = protocol::key_by_id(id) else { continue };
+                    let setting = match c {
+                        Json::Null => Some(None),
+                        Json::Str(s) => parse_color(s).map(Some),
+                        _ => None,
+                    };
+                    if let Some(s) = setting {
+                        v.retain(|(o, _)| o != k.id);
+                        v.push((k.id.to_string(), s));
+                    }
+                }
+                v
+            },
             processes: list("process"),
             steam_ids: list("steam_app_id"),
             windows: match j.get("bind").and_then(|b| b.get("windows")) {
@@ -424,6 +479,9 @@ impl Profile {
             ("reactive", json::obj(vec![
                 ("enabled", Json::Bool(self.reactive.enabled)), ("color", json::s(&color_hex(self.reactive.color))),
                 ("fade_ms", Json::Num(self.reactive.fade_ms as f64)), ("ripple", Json::Bool(self.reactive.ripple)),
+                ("keys", Json::Obj(self.reactive_keys.iter().map(|(k, c)| {
+                    (k.clone(), c.map(|c| json::s(&color_hex(c))).unwrap_or(Json::Null))
+                }).collect())),
             ])),
             ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
                 ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
@@ -497,7 +555,7 @@ impl Profile {
 
     /// (LED position, colour) for the device.
     pub fn per_key_leds(&self) -> Vec<(u8, [u8; 3])> {
-        if self.light.mode != "custom" {
+        if !uses_per_key(&self.light.mode) {
             return Vec::new();
         }
         self.per_key.iter().filter_map(|(id, c)| protocol::key_by_id(id).map(|k| (k.led, *c))).collect()
@@ -539,7 +597,13 @@ pub struct Settings {
     pub start_at_login: bool,
     /// Automatic switching follows the focused window (KDE Plasma) instead of running games.
     pub switch_on_focus: bool,
+    /// Where OpenRGB's SDK server listens (OpenRGB lighting mode).
+    pub openrgb_host: String,
+    pub openrgb_port: u16,
 }
+
+pub const OPENRGB_HOST: &str = "127.0.0.1";
+pub const OPENRGB_PORT: u16 = 6742;
 
 /// Running in a KDE Plasma session (where focus switching works).
 pub fn is_kde() -> bool {
@@ -549,7 +613,7 @@ pub fn is_kde() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true,
-                   switch_on_focus: is_kde() }
+                   switch_on_focus: is_kde(), openrgb_host: OPENRGB_HOST.into(), openrgb_port: OPENRGB_PORT }
     }
 }
 
@@ -593,6 +657,12 @@ impl Store {
                 Some(v) => v == "focused",
                 None => is_kde(),
             };
+            if let Some(o) = j.get("openrgb") {
+                settings.openrgb_host = o.get("host").and_then(|v| v.str()).map(str::trim).filter(|h| !h.is_empty())
+                    .unwrap_or(OPENRGB_HOST).to_string();
+                settings.openrgb_port = o.get("port").and_then(|v| v.int()).filter(|p| (1..=65535).contains(p))
+                    .unwrap_or(OPENRGB_PORT as i64) as u16;
+            }
         }
         let mut profiles = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("profiles")) {
@@ -681,6 +751,7 @@ impl Store {
             ("tray", Json::Bool(s.tray)),
             ("start_at_login", Json::Bool(s.start_at_login)),
             ("switch_on", json::s(if s.switch_on_focus { "focused" } else { "running" })),
+            ("openrgb", json::obj(vec![("host", json::s(&s.openrgb_host)), ("port", json::n(s.openrgb_port as i64))])),
         ]);
         write_atomic(&dir.join("settings.json"), &settings.to_string())?;
         let mut keep = Vec::new();

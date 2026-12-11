@@ -29,6 +29,8 @@ pub enum Status {
     Permission,
     /// An RK keyboard is plugged in, but from a family the app can't write to yet.
     Unsupported,
+    /// No hardware: a layout is being tried out (KLUDGEKIT_SIMULATE).
+    Simulated,
 }
 
 pub struct Keyboard {
@@ -36,6 +38,7 @@ pub struct Keyboard {
     handle: Option<sys::Handle>,
     dry_run: bool,
     verbose: bool,
+    simulated: bool,
 }
 
 pub(crate) fn hex(buf: &[u8]) -> String {
@@ -46,7 +49,11 @@ pub(crate) fn hex(buf: &[u8]) -> String {
 impl Keyboard {
     pub fn open(node: Option<&str>, dry_run: bool, verbose: bool) -> Result<Keyboard, String> {
         if dry_run {
-            return Ok(Keyboard { node: "(dry run)".into(), handle: None, dry_run, verbose: true });
+            return Ok(Keyboard { node: "(dry run)".into(), handle: None, dry_run, verbose: true, simulated: false });
+        }
+        if crate::store::simulating().is_some() {
+            // Packets go nowhere; what was "sent" is still recorded (in the simulation's folder).
+            return Ok(Keyboard { node: "(simulated)".into(), handle: None, dry_run: true, verbose, simulated: true });
         }
         let ifaces: Vec<Iface> = find().into_iter().filter(|i| i.feature_len >= 63).collect();
         let node = match node {
@@ -57,11 +64,15 @@ impl Keyboard {
             },
         };
         let handle = sys::open(&node)?;
-        Ok(Keyboard { node, handle: Some(handle), dry_run, verbose })
+        Ok(Keyboard { node, handle: Some(handle), dry_run, verbose, simulated: false })
     }
 
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
+    }
+
+    pub fn is_simulated(&self) -> bool {
+        self.simulated
     }
 
     fn show(&self, tag: &str, buf: &[u8]) {
@@ -229,6 +240,9 @@ pub fn not_found_message() -> String {
 }
 
 pub fn status() -> Status {
+    if crate::store::simulating().is_some() {
+        return Status::Simulated;
+    }
     let ifaces: Vec<Iface> = find().into_iter().filter(|i| i.feature_len >= 63).collect();
     match ifaces.first() {
         None if detect().iter().any(|d| !d.family.can_write()) => Status::Unsupported,

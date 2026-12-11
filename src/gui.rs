@@ -48,6 +48,23 @@ enum KbState {
     Differs,
 }
 
+/// What clicking a key on the Per-key tab changes.
+#[derive(Clone, Copy, PartialEq)]
+enum Layer {
+    /// The key's resting colour.
+    Base,
+    /// What the key does in reactive lighting.
+    Reactive,
+}
+
+/// In the reactive layer, what a click sets.
+#[derive(Clone, Copy, PartialEq)]
+enum ReactiveTool {
+    Colour,
+    Inherit,
+    NoTrigger,
+}
+
 enum Dialog {
     None,
     New(String),
@@ -74,6 +91,14 @@ struct App {
     paint_hex: String,
     map_text: String,
     map_clear_others: bool,
+    layer: Layer,
+    reactive_tool: ReactiveTool,
+    /// OpenRGB devices from the last "Find devices" (filled in by a thread).
+    openrgb_found: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<kludgekit::openrgb::Controller>, String>>>>,
+    openrgb_looking: bool,
+    /// RK keyboards plugged in: (vid, pid, writable), re-read every 2 seconds.
+    detected: Vec<(u16, u16, bool)>,
+    detected_at: std::time::Instant,
     remap_key: Option<&'static str>,
     /// Fingerprints of what the keyboard last accepted (lighting, keys), re-read every second.
     written: (Option<u64>, Option<u64>),
@@ -124,6 +149,15 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> App {
         let ctx = cc.egui_ctx.clone();
         ctx.set_theme(egui::Theme::Dark);
+        // SIGINT/SIGTERM/SIGHUP close the window the normal way (on_exit waits for writes).
+        kludgekit::shutdown::install();
+        {
+            let ctx = ctx.clone();
+            kludgekit::shutdown::on_request(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            });
+        }
         let repaint = ctx.clone();
         let worker = worker::spawn(move || repaint.request_repaint());
         let games_rx = spawn_game_watcher(ctx.clone());
@@ -150,6 +184,12 @@ impl App {
             paint: [255, 60, 60],
             paint_hex: kstore::color_hex([255, 60, 60]),
             map_text: String::new(),
+            layer: Layer::Base,
+            reactive_tool: ReactiveTool::Colour,
+            openrgb_found: Default::default(),
+            openrgb_looking: false,
+            detected: Vec::new(),
+            detected_at: std::time::Instant::now() - Duration::from_secs(10),
             map_clear_others: false,
             remap_key: None,
             written: (None, None),
@@ -209,8 +249,11 @@ impl App {
                 "You've changed lighting or keys since this profile was last sent. Macro scripts apply by themselves.".into()),
             (KbState::Shows(other), true) => ("\u{25CF} Apply profile", Some(ACCENT), Some(format!("Keyboard shows \u{201c}{}\u{201d}", other)),
                 "Another profile is on the keyboard (a game profile, maybe). Click to send this one.".into()),
+            (KbState::Matches, false) => ("Applied \u{2713}", None, None,
+                format!("The keyboard shows \u{201c}{}\u{201d}. The \u{2605} active profile is unchanged.", name)),
             (_, false) => ("Apply profile", Some(ACCENT), None,
-                format!("Make \u{201c}{}\u{201d} the active profile and send its lighting and keys to the keyboard.", name)),
+                format!("Send \u{201c}{}\u{201d}'s lighting and keys to the keyboard. The \u{2605} active profile stays as it is; \
+                         double-click the profile or press \u{201c}Use this profile\u{201d} to make it active.", name)),
             (KbState::Unknown, true) => ("Apply profile", None, None, "Send this profile's lighting and keys to the keyboard.".into()),
         };
         let mut b = egui::Button::new(RichText::new(text).strong()).min_size(vec2(120.0, 26.0));
@@ -218,7 +261,7 @@ impl App {
             b = b.fill(f);
         }
         if ui.add_enabled(!self.busy, b).on_hover_text(tip).clicked() {
-            self.activate(Cmd::Apply);
+            self.apply(Cmd::Apply);
         }
         if let Some(t) = badge {
             ui.label(RichText::new(t).small().color(WARN));
@@ -293,6 +336,15 @@ impl App {
         self.send(cmd(p), "Sending to the keyboard\u{2026}");
     }
 
+    /// Save and send (part of) the selected profile without changing which profile is active.
+    fn apply(&mut self, cmd: fn(Profile) -> Cmd) {
+        if !self.save() {
+            return;
+        }
+        let p = self.profile().clone();
+        self.send(cmd(p), "Sending to the keyboard\u{2026}");
+    }
+
     fn load_bind_text(&mut self) {
         let (procs, steam) = (self.profile().processes.join(", "), self.profile().steam_ids.join(", "));
         self.proc_text = procs;
@@ -328,18 +380,57 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("KludgeKit").strong());
             ui.add_space(12.0);
-            let (dot, text) = match self.status {
-                Some(Status::Ready) => (Color32::from_rgb(74, 222, 128), "Keyboard connected"),
-                Some(Status::Missing) => (Color32::from_rgb(248, 113, 113), "Keyboard not found: plug in the USB cable"),
-                Some(Status::Permission) => (Color32::from_rgb(250, 204, 21), "Keyboard found, needs permission"),
-                Some(Status::Unsupported) => (Color32::from_rgb(250, 204, 21), "RK keyboard found, not supported yet"),
-                None => (Color32::GRAY, "Checking\u{2026}"),
+            if self.detected_at.elapsed() > Duration::from_secs(2) {
+                self.detected = kludgekit::device::detect().iter().map(|d| (d.vid, d.pid, d.family.can_write())).collect();
+                self.detected_at = std::time::Instant::now();
+            }
+            let model = kludgekit::models::current();
+            let (green, red, amber) = (Color32::from_rgb(74, 222, 128), Color32::from_rgb(248, 113, 113), Color32::from_rgb(250, 204, 21));
+            let (dot, state, hint) = match self.status {
+                Some(Status::Ready) => (green, "Connected", None),
+                Some(Status::Missing) => (red, "Disconnected", Some("No supported keyboard found: plug in the USB cable. You can still edit profiles.".to_string())),
+                Some(Status::Permission) => (amber, "Connected, needs permission", None),
+                Some(Status::Unsupported) => (amber, "Not supported yet", Some(kludgekit::device::not_found_message())),
+                Some(Status::Simulated) => (Color32::from_rgb(96, 165, 250), "Simulated",
+                    Some("No keyboard is touched: changes are saved in a separate settings folder for this simulation. \
+                          Start one with KLUDGEKIT_SIMULATE=<layout id> kludgekit (Settings \u{2192} Test a layout).".to_string())),
+                None => (Color32::GRAY, "Checking\u{2026}", None),
             };
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
-            let l = ui.label(text);
-            if self.status == Some(Status::Unsupported) {
-                l.on_hover_text(kludgekit::device::not_found_message());
+            let l = ui.label(state);
+            if let Some(h) = &hint {
+                l.on_hover_text(h.as_str());
+            }
+            // which keyboard: the model and its USB ID, and whether its layout is verified
+            let (name, usb, known) = match self.status {
+                Some(Status::Unsupported) => {
+                    let d = self.detected.iter().find(|d| !d.2).copied();
+                    ("RK keyboard".to_string(), d.map(|d| (d.0, d.1)), false)
+                }
+                Some(Status::Ready) | Some(Status::Permission) => {
+                    let d = self.detected.iter().find(|d| d.2 && model.usb.contains(&(d.0, d.1))).or(self.detected.iter().find(|d| d.2));
+                    (model.name.to_string(), d.map(|d| (d.0, d.1)), true)
+                }
+                _ => (model.name.to_string(), model.usb.first().copied(), true),
+            };
+            ui.add_space(6.0);
+            let faded = matches!(self.status, Some(Status::Missing) | None);
+            ui.label(RichText::new(&name).color(if faded { Color32::GRAY } else { Color32::from_gray(225) }))
+                .on_hover_text(if faded { "The layout you're editing" } else { "The keyboard model" });
+            if let Some((v, p)) = usb {
+                ui.label(RichText::new(format!("{:04x}:{:04x}", v, p)).monospace().small().color(Color32::GRAY))
+                    .on_hover_text("USB vendor:product ID");
+            }
+            if known {
+                let (badge, colour, tip) = if model.verified {
+                    ("Verified", green, "This layout and protocol have been checked on a real keyboard.")
+                } else {
+                    ("Experimental", amber, "This layout hasn't been checked on a real keyboard yet. Lighting and key positions may be off; \
+                                             try it in a simulation first (Settings \u{2192} Test a layout).")
+                };
+                egui::Frame::new().fill(colour.gamma_multiply(0.18)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| ui.label(RichText::new(badge).small().color(colour))).response.on_hover_text(tip);
             }
             if layer::SUPPORTED {
                 ui.add_space(16.0);
@@ -621,6 +712,11 @@ impl App {
                         ui.separator();
                         ui.selectable_value(&mut l.mode, "custom".to_string(), "Per-key colours");
                         ui.selectable_value(&mut l.mode, "off".to_string(), "Off");
+                        ui.separator();
+                        for m in kstore::SOFTWARE_MODES {
+                            ui.selectable_value(&mut l.mode, m.to_string(), protocol::mode_label(m))
+                                .on_hover_text("Drawn by KludgeKit's helper on this computer, over your per-key colours");
+                        }
                     });
                 ui.end_row();
 
@@ -640,7 +736,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Speed");
-                ui.add_enabled_ui(l.mode != "static" && l.mode != "off" && l.mode != "custom", |ui| {
+                ui.add_enabled_ui(!matches!(l.mode.as_str(), "static" | "off" | "custom" | "audio" | "openrgb"), |ui| {
                     ui.add(egui::Slider::new(&mut l.speed, 0..=15));
                 });
                 ui.end_row();
@@ -657,8 +753,21 @@ impl App {
                 ui.end_row();
             });
         }
-        if self.store.profiles[sel].light.mode == "custom" {
-            ui.label(RichText::new("Set the colours in the Per-key colours tab.").color(Color32::GRAY));
+        match self.store.profiles[sel].light.mode.as_str() {
+            "custom" => {
+                ui.label(RichText::new("Set the colours in the Per-key colours tab.").color(Color32::GRAY));
+            }
+            "fire" => {
+                ui.label(RichText::new("Flames rise from the bottom row, over your per-key colours (they show where the flames are low). \
+                                        Speed sets how fast they move. Drawn by the helper about 30 times a second.").color(Color32::GRAY));
+            }
+            "audio" => {
+                ui.label(RichText::new("A spectrum of whatever this computer is playing, bass on the left, filling up from the bottom row. \
+                                        Keys without signal show your per-key colours; silence shows only them. Needs parec or pw-record \
+                                        (PipeWire), and the helper running.").color(Color32::GRAY));
+            }
+            "openrgb" => self.openrgb_panel(ui),
+            _ => {}
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
@@ -674,10 +783,94 @@ impl App {
             apply = true;
         }
         if apply {
-            self.activate(Cmd::Lighting);
+            self.apply(Cmd::Lighting);
         }
         ui.add_space(18.0);
         self.reactive_panel(ui);
+    }
+
+    /// OpenRGB mode: where OpenRGB's SDK server is, and which device or zone to copy.
+    fn openrgb_panel(&mut self, ui: &mut egui::Ui) {
+        let sel = self.sel;
+        ui.label(RichText::new("Copies the colours of a device or zone OpenRGB controls (start OpenRGB with its SDK server on). \
+                                When OpenRGB isn't reachable, your per-key colours show.").color(Color32::GRAY));
+        ui.add_space(4.0);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.store.settings.openrgb_host).desired_width(120.0)).lost_focus();
+            ui.label(":");
+            let mut port = self.store.settings.openrgb_port as u32;
+            if ui.add(egui::DragValue::new(&mut port).range(1..=65535)).changed() {
+                self.store.settings.openrgb_port = port as u16;
+                changed = true;
+            }
+            if ui.add_enabled(!self.openrgb_looking, egui::Button::new("Find devices")).clicked() {
+                let (host, port) = (self.store.settings.openrgb_host.clone(), self.store.settings.openrgb_port);
+                let found = self.openrgb_found.clone();
+                let ctx = ui.ctx().clone();
+                self.openrgb_looking = true;
+                std::thread::spawn(move || {
+                    let r = kludgekit::openrgb::list(&host, port);
+                    if let Ok(mut f) = found.lock() {
+                        *f = Some(r);
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            if ui.small_button("Default").on_hover_text("127.0.0.1:6742").clicked() {
+                self.store.settings.openrgb_host = kstore::OPENRGB_HOST.into();
+                self.store.settings.openrgb_port = kstore::OPENRGB_PORT;
+                changed = true;
+            }
+        });
+        if let Some(r) = self.openrgb_found.lock().ok().and_then(|f| f.clone()) {
+            self.openrgb_looking = false;
+            match r {
+                Err(e) => {
+                    ui.label(RichText::new(e).color(WARN));
+                }
+                Ok(list) if list.is_empty() => {
+                    ui.label(RichText::new("OpenRGB has no devices.").color(WARN));
+                }
+                Ok(list) => {
+                    let l = &mut self.store.profiles[sel].light;
+                    ui.horizontal(|ui| {
+                        ui.label("Device");
+                        let before = (l.openrgb_controller.clone(), l.openrgb_zone.clone());
+                        egui::ComboBox::new("orgb-dev", "").width(200.0)
+                            .selected_text(if l.openrgb_controller.is_empty() { "First device".to_string() } else { l.openrgb_controller.clone() })
+                            .show_ui(ui, |ui| {
+                                for c in &list {
+                                    ui.selectable_value(&mut l.openrgb_controller, c.name.clone(), &c.name);
+                                }
+                            });
+                        let zones: Vec<String> = list.iter().find(|c| c.name == l.openrgb_controller)
+                            .map(|c| c.zones.iter().map(|z| z.name.clone()).collect()).unwrap_or_default();
+                        if !zones.contains(&l.openrgb_zone) {
+                            l.openrgb_zone.clear();
+                        }
+                        ui.label("Zone");
+                        egui::ComboBox::new("orgb-zone", "").width(160.0)
+                            .selected_text(if l.openrgb_zone.is_empty() { "Whole device".to_string() } else { l.openrgb_zone.clone() })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut l.openrgb_zone, String::new(), "Whole device");
+                                for z in &zones {
+                                    ui.selectable_value(&mut l.openrgb_zone, z.clone(), z);
+                                }
+                            });
+                        changed |= before != (l.openrgb_controller.clone(), l.openrgb_zone.clone());
+                    });
+                }
+            }
+        } else if !self.store.profiles[sel].light.openrgb_controller.is_empty() {
+            let l = &self.store.profiles[sel].light;
+            ui.label(format!("Copying {}{}. Press Find devices to change it.", l.openrgb_controller,
+                             if l.openrgb_zone.is_empty() { String::new() } else { format!(" / {}", l.openrgb_zone) }));
+        }
+        if changed {
+            self.save();
+        }
     }
 
     /// Reactive keys: on/off, flash colour, fade. Saved at once; the helper picks it up by itself
@@ -727,9 +920,12 @@ impl App {
     /// Draws the RK61 and returns the key that was clicked (and whether it was a right-click).
     /// `look` gives each key's colour, a second line, whether it's selected, and its note.
     fn keyboard(ui: &mut egui::Ui, look: impl Fn(&Key) -> (Color32, Option<String>, bool, Option<String>)) -> Option<(&'static Key, bool)> {
-        let width = ui.available_width().clamp(420.0, 860.0);
-        let s = width / 632.0;
-        let (area, _) = ui.allocate_exact_size(vec2(632.0 * s, 210.0 * s), Sense::hover());
+        // drawn at the layout's own size (layout files can be wider or taller than the RK61's)
+        let model = kludgekit::models::current();
+        let (lw, lh) = (model.width.max(1) as f32, model.height.max(1) as f32);
+        let width = ui.available_width().clamp(420.0, 860.0 * lw / 632.0);
+        let s = (width / lw).min(ui.available_width() / lw);
+        let (area, _) = ui.allocate_exact_size(vec2(lw * s, lh * s), Sense::hover());
         let mut clicked = None;
         for k in protocol::layout().iter() {
             let r = Rect::from_min_size(area.min + vec2(k.x as f32 * s, k.y as f32 * s), vec2(k.w as f32 * s, k.h as f32 * s)).shrink(1.0);
@@ -800,25 +996,88 @@ impl App {
             } else if parsed.is_none() && !self.paint_hex.trim().is_empty() {
                 ui.label(RichText::new("not a colour").small().color(WARN));
             }
-            ui.add_space(12.0);
-            ui.label(RichText::new("Click a key to paint it, right-click to make it black.").color(Color32::GRAY));
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let sel = self.sel;
+        ui.horizontal(|ui| {
+            ui.label("Editing layer");
+            ui.selectable_value(&mut self.layer, Layer::Base, "Base colour")
+                .on_hover_text("The colour each key rests at");
+            ui.selectable_value(&mut self.layer, Layer::Reactive, "Reactive colour")
+                .on_hover_text("What each key does when pressed, with reactive keys on (Lighting tab)");
+            ui.add_space(12.0);
+            if self.layer == Layer::Base {
+                ui.label(RichText::new("Click a key to paint it, right-click to make it black.").color(Color32::GRAY));
+            }
+        });
+        if self.layer == Layer::Reactive {
+            ui.horizontal(|ui| {
+                ui.label("Click sets");
+                ui.radio_value(&mut self.reactive_tool, ReactiveTool::Colour, "its own flash colour (the paint colour)");
+                ui.radio_value(&mut self.reactive_tool, ReactiveTool::Inherit, "profile default");
+                ui.radio_value(&mut self.reactive_tool, ReactiveTool::NoTrigger, "disabled / no trigger")
+                    .on_hover_text("The key doesn't flash or start a ripple, e.g. Shift or Tab");
+            });
+            let r = &self.store.profiles[sel].reactive;
+            let note = if !r.enabled {
+                Some("Reactive keys are off for this profile: turn them on in the Lighting tab.".to_string())
+            } else if !kludgekit::reactive::supported_mode(&self.store.profiles[sel].light.mode) {
+                Some("Reactive keys don't run over this profile's built-in effect.".to_string())
+            } else {
+                None
+            };
+            ui.label(RichText::new(note.unwrap_or_else(|| "Right-click a key to put it back to the profile default. Changes apply straight away.".into()))
+                .small().color(if r.enabled { Color32::GRAY } else { WARN }));
+        }
+        ui.add_space(8.0);
         let colours = self.store.profiles[sel].per_key.clone();
         let notes = self.store.profiles[sel].notes.clone();
+        let reactive_keys = self.store.profiles[sel].reactive_keys.clone();
+        let default_flash = self.store.profiles[sel].reactive.color;
+        let layer = self.layer;
         let hit = Self::keyboard(ui, |k| {
-            let c = colours.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
             let note = notes.iter().find(|(id, _)| id == k.id).map(|(_, t)| t.clone());
+            if layer == Layer::Reactive {
+                return match reactive_keys.iter().find(|(id, _)| id == k.id) {
+                    Some((_, Some(c))) => (Color32::from_rgb(c[0], c[1], c[2]), Some("own".into()), false, note),
+                    Some((_, None)) => (Color32::from_gray(28), Some("\u{2298} off".into()), false, note),
+                    // the profile's flash colour, dimmed so own colours stand out
+                    None => (Color32::from_rgb(default_flash[0], default_flash[1], default_flash[2]).gamma_multiply(0.35), None, false, note),
+                };
+            }
+            let c = colours.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
             (c.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(KEY_BG), None, false, note)
         });
         if let Some((k, right)) = hit {
-            let pk = &mut self.store.profiles[sel].per_key;
-            pk.retain(|(id, _)| id != k.id);
-            if !right {
-                pk.push((k.id.to_string(), self.paint));
+            if layer == Layer::Reactive {
+                let rk = &mut self.store.profiles[sel].reactive_keys;
+                rk.retain(|(id, _)| id != k.id);
+                match (right, self.reactive_tool) {
+                    (true, _) | (false, ReactiveTool::Inherit) => {}
+                    (false, ReactiveTool::Colour) => rk.push((k.id.to_string(), Some(self.paint))),
+                    (false, ReactiveTool::NoTrigger) => rk.push((k.id.to_string(), None)),
+                }
+            } else {
+                let pk = &mut self.store.profiles[sel].per_key;
+                pk.retain(|(id, _)| id != k.id);
+                if !right {
+                    pk.push((k.id.to_string(), self.paint));
+                }
             }
             self.save();
+        }
+        if layer == Layer::Reactive {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let n = self.store.profiles[sel].reactive_keys.len();
+                if ui.add_enabled(n > 0, egui::Button::new("All keys to profile default")).clicked() {
+                    self.store.profiles[sel].reactive_keys.clear();
+                    self.save();
+                }
+                ui.label(RichText::new(format!("Dim keys flash the profile's colour; \u{201c}own\u{201d} keys their own; \u{2298} keys don't react. {} set individually.", n))
+                    .small().color(Color32::GRAY));
+            });
+            return; // the rest of the tab edits base colours
         }
         ui.add_space(10.0);
         let busy = self.busy;
@@ -848,7 +1107,7 @@ impl App {
         }
         if apply {
             self.store.profiles[sel].light.mode = "custom".into();
-            self.activate(Cmd::Lighting);
+            self.apply(Cmd::Lighting);
         }
         ui.label(RichText::new("Brightness comes from the Lighting tab.").small().color(Color32::GRAY));
     }
@@ -1031,7 +1290,7 @@ impl App {
             apply = true;
         }
         if apply {
-            self.activate(Cmd::Keys);
+            self.apply(Cmd::Keys);
         }
         ui.label(RichText::new("Fn can't be remapped, so the Fn layer always keeps working.").small().color(Color32::GRAY));
     }
@@ -1487,11 +1746,50 @@ impl App {
         }
         ui.label(RichText::new("You can close this window: the helper keeps running macros, game switching and dimming in the background. \
                                 Open the window again from the tray icon or your app menu.").small().color(Color32::GRAY));
+
+        ui.add_space(16.0);
+        ui.label(RichText::new("Test a layout").strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Opens a second window that simulates a keyboard: you can edit and \u{201c}apply\u{201d} \
+            profiles without hardware, in a separate settings folder. Add your own layout files to {} (see README).",
+            kludgekit::models::user_dir().display())).small().color(Color32::GRAY));
+        let mut open = None;
+        ui.horizontal_wrapped(|ui| {
+            for m in kludgekit::models::all() {
+                let label = format!("{}{}", m.name, if m.verified { "" } else { " (experimental)" });
+                if ui.button(label).on_hover_text(format!("Layout \u{201c}{}\u{201d}, {} keys", m.id, m.keys.len())).clicked() {
+                    open = Some(m.id);
+                }
+            }
+        });
+        for w in kludgekit::models::warnings() {
+            ui.label(RichText::new(w).small().color(WARN));
+        }
+        if let Some(id) = open {
+            match service::open_simulation(id) {
+                Ok(()) => self.say(format!("Opening a simulated {} window.", id), false),
+                Err(e) => self.say(format!("Couldn't open the simulation: {}", e), true),
+            }
+        }
     }
 
 }
 
 impl eframe::App for App {
+    /// Closing (or SIGTERM): don't cut a lighting or key-map write off half way.
+    fn on_exit(&mut self) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while self.busy && std::time::Instant::now() < until {
+            match self.worker.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Done(_)) | Ok(Event::Failed(_)) => self.busy = false,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        kludgekit::device::exclusive(|| ()); // and any other KludgeKit write on this computer
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.check_disk();
@@ -1562,6 +1860,9 @@ impl eframe::App for App {
 }
 
 pub fn run() -> i32 {
+    if kludgekit::store::simulating().is_some() {
+        return run_window(None); // a simulation opens next to the real window
+    }
     // One window only: if KludgeKit is already open, bring it forward instead.
     let Some(listener) = service::window_listen() else {
         if service::tell_window("show") {
@@ -1593,7 +1894,10 @@ fn listen_for_commands(listener: std::net::TcpListener, ctx: egui::Context) -> R
 fn run_window(listener: Option<std::net::TcpListener>) -> i32 {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KludgeKit")
+            .with_title(match kludgekit::store::simulating() {
+                Some(id) => format!("KludgeKit (simulating {})", id),
+                None => "KludgeKit".to_string(),
+            })
             .with_app_id("kludgekit")
             .with_inner_size([980.0, 660.0])
             .with_min_inner_size([780.0, 540.0]),

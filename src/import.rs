@@ -24,7 +24,7 @@ use crate::store::{self, Profile, Store, WindowRule};
 
 const TOP_FIELDS: [&str; 3] = ["name", "match", "lighting"];
 const MATCH_FIELDS: [&str; 4] = ["window_class", "title_contains", "process", "steam_app_id"];
-const LIGHTING_FIELDS: [&str; 7] = ["mode", "base_color", "brightness", "speed", "direction", "reactive", "keys"];
+const LIGHTING_FIELDS: [&str; 8] = ["mode", "base_color", "brightness", "speed", "direction", "reactive", "keys", "openrgb"];
 const REACTIVE_FIELDS: [&str; 4] = ["enabled", "effect", "color", "fade_ms"];
 const NAME_MAX: usize = 40;
 
@@ -242,16 +242,39 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                 let mut bad_keys = Vec::new();
                 if let Some(k) = l.get("keys") {
                     if fields(k, "lighting.keys", &[], &mut Vec::new()) {
+                        let mut seen: Vec<(&'static str, String)> = Vec::new();
                         for (kname, v) in k.obj() {
-                            let c = colour(v, &format!("lighting.keys.{}", kname), &mut errs);
+                            let what = format!("lighting.keys.{}", kname);
+                            // "#FF5A00", or {"base": "#FF5A00", "reactive": "#00E5FF" | null | "inherit"}
+                            let (base_c, react): (Option<[u8; 3]>, Option<Option<[u8; 3]>>) = match v {
+                                Json::Obj(_) => {
+                                    fields(v, &what, &["base", "reactive"], &mut errs);
+                                    if v.get("base").is_none() && v.get("reactive").is_none() {
+                                        errs.push(format!("{}: give \"base\" and/or \"reactive\".", what));
+                                    }
+                                    let b = v.get("base").and_then(|x| colour(x, &format!("{}.base", what), &mut errs));
+                                    let r = match v.get("reactive") {
+                                        None => None,
+                                        Some(Json::Null) => Some(None), // never triggers
+                                        Some(Json::Str(t)) if t.trim().eq_ignore_ascii_case("inherit") => None,
+                                        Some(x) => colour(x, &format!("{}.reactive", what), &mut errs).map(Some),
+                                    };
+                                    (b, r)
+                                }
+                                _ => (colour(v, &what, &mut errs), None),
+                            };
                             match key_id(kname) {
                                 None => bad_keys.push(format!("\"{}\"", kname)),
-                                Some(id) => match keys.iter().find(|(other, _, _)| *other == id) {
-                                    Some((_, _, first)) => errs.push(format!(
+                                Some(id) => match seen.iter().find(|(other, _)| *other == id) {
+                                    Some((_, first)) => errs.push(format!(
                                         "lighting.keys: \"{}\" and \"{}\" are the same key ({}). List it once.", first, kname, id)),
                                     None => {
-                                        if let Some(c) = c {
+                                        seen.push((id, kname.clone()));
+                                        if let Some(c) = base_c {
                                             keys.push((id, c, kname.clone()));
+                                        }
+                                        if let Some(r) = react {
+                                            p.reactive_keys.push((id.to_string(), r));
                                         }
                                     }
                                 },
@@ -269,7 +292,7 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                             Some(m) => Some(m),
                             None => {
                                 let effects: Vec<&str> = protocol::MODES.iter().map(|m| m.0).collect();
-                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, or an effect: {}.",
+                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, fire, audio, openrgb, or a built-in effect: {}.",
                                                   name, effects.join(", ")));
                                 None
                             }
@@ -287,11 +310,17 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                     if let Some(b) = base {
                         p.light.color = b;
                     }
-                    if m == "custom" && base.is_none() && l.get("base_color").is_none() {
+                    if crate::store::uses_per_key(m) && base.is_none() && l.get("base_color").is_none() {
                         errs.push("lighting.base_color is missing. It's the colour for every key you don't list.".into());
                     }
-                    if m != "custom" && !keys.is_empty() {
+                    if !crate::store::uses_per_key(m) && !keys.is_empty() {
                         notes.push(format!("The key colours are saved, but the \u{201c}{}\u{201d} effect doesn't show them; they show in per-key mode.", m));
+                    }
+                }
+                if let Some(o) = l.get("openrgb") {
+                    if fields(o, "lighting.openrgb", &["controller", "zone"], &mut errs) {
+                        p.light.openrgb_controller = o.get("controller").and_then(|v| text(v, "lighting.openrgb.controller", &mut errs)).unwrap_or("").into();
+                        p.light.openrgb_zone = o.get("zone").and_then(|v| text(v, "lighting.openrgb.zone", &mut errs)).unwrap_or("").into();
                     }
                 }
                 if let Some(v) = l.get("brightness") {
@@ -313,7 +342,7 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                         });
                         p.per_key.push((k.id.to_string(), c));
                     }
-                    if filled > 0 && p.light.mode == "custom" {
+                    if filled > 0 && crate::store::uses_per_key(&p.light.mode) {
                         notes.push(format!("{} key{} not listed got the base colour {}.", filled, if filled == 1 { "" } else { "s" },
                                            store::color_hex(b).to_uppercase()));
                     }
@@ -449,6 +478,29 @@ mod tests {
     }
 
     #[test]
+    fn keys_can_set_reactive_colours_and_exclusions() {
+        let p = parse(r##"{"name": "x", "lighting": {"mode": "per_key", "base_color": "#101010",
+            "reactive": {"color": "#FFFFFF"},
+            "keys": {"W": {"base": "#FF5A00", "reactive": "#00E5FF"}, "Tab": {"base": "#FF5A00", "reactive": null},
+                     "LeftShift": {"reactive": null}, "A": {"base": "#00FF00", "reactive": "inherit"}, "D": "#0000ff"}}}"##).unwrap().profile;
+        let col = |id: &str| p.per_key.iter().find(|(k, _)| k == id).unwrap().1;
+        assert_eq!((col("W"), col("Tab"), col("LShift"), col("A")), ([255, 90, 0], [255, 90, 0], [16, 16, 16], [0, 255, 0]));
+        assert_eq!(p.reactive_keys, vec![("W".to_string(), Some([0, 0xe5, 0xff])), ("Tab".to_string(), None), ("LShift".to_string(), None)]);
+        // the engine: excluded keys don't trigger, overrides use their own colour
+        let led = |id: &str| crate::protocol::key_by_id(id).unwrap().led;
+        assert_eq!(crate::reactive::trigger_for(&p, led("Tab")), None);
+        assert_eq!(crate::reactive::trigger_for(&p, led("W")), Some(Some([0, 0xe5, 0xff])));
+        assert_eq!(crate::reactive::trigger_for(&p, led("A")), Some(None)); // the profile's colour
+        // and they survive saving
+        assert_eq!(Profile::from_json(&p.to_json()).unwrap().reactive_keys, p.reactive_keys);
+        let e = parse(r##"{"name": "x", "lighting": {"mode": "per_key", "base_color": "#000",
+            "keys": {"W": {}, "E": {"base": "#zz0000"}, "R": {"glow": "#fff"}}}}"##).unwrap_err();
+        for needle in ["lighting.keys.W: give", "lighting.keys.E.base", "unknown field \"glow\""] {
+            assert!(e.contains(needle), "{} in {}", needle, e);
+        }
+    }
+
+    #[test]
     fn normalises_key_aliases() {
         for (name, id) in [("LeftShift", "LShift"), ("LeftCtrl", "LCtrl"), ("CapsLock", "Caps"), ("caps lock", "Caps"),
                            ("Escape", "Esc"), ("KEY_W", "W"), ("KeyW", "W"), ("Digit1", "1"), ("1", "1"),
@@ -486,6 +538,10 @@ mod tests {
         assert!(parse(r#"{"name": "x", "match": {}, "lighting": {"mode": "off"}}"#).unwrap_err().contains("no rules"));
         assert!(parse(r#"{"name": "x", "match": {"steam_app_id": "abc"}, "lighting": {"mode": "off"}}"#).unwrap_err().contains("digits"));
         assert!(parse(r#"{"name": "x", "lighting": {"mode": "off", "brightness": 7.5}}"#).unwrap_err().contains("whole number"));
+        let fire = parse(r##"{"name": "x", "lighting": {"mode": "fire", "base_color": "#140905", "speed": 12}}"##).unwrap().profile;
+        assert_eq!((fire.light.mode.as_str(), fire.per_key.len(), fire.light.speed), ("fire", 61, 12));
+        let o = parse(r##"{"name": "x", "lighting": {"mode": "openrgb", "base_color": "#000", "openrgb": {"controller": "LED Strip", "zone": "Front"}}}"##).unwrap().profile;
+        assert_eq!((o.light.openrgb_controller.as_str(), o.light.openrgb_zone.as_str()), ("LED Strip", "Front"));
         let ok = parse(r##"{"name": "x", "match": {"steam_app_id": 2694490, "process": ["a.exe", "b"]}, "lighting": {"mode": "Static", "base_color": "#ABC"}}"##).unwrap();
         assert_eq!(ok.profile.steam_ids, vec!["2694490"]);
         assert_eq!(ok.profile.processes, vec!["a.exe", "b"]);

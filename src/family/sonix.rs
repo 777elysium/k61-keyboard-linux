@@ -46,7 +46,9 @@ pub const MODES: [(&str, bool, bool); 19] = [
 /// Effect names the app accepts: the built-ins, plus "custom" (per-key colours) and "off".
 pub fn mode_id(name: &str) -> Option<u8> {
     match name {
-        "custom" | "off" => Some(MODE_PER_KEY),
+        // Software effects run in KludgeKit's helper; the keyboard itself shows the per-key
+        // colours underneath (and keeps them when the helper isn't running).
+        "custom" | "off" | "fire" | "audio" | "openrgb" => Some(MODE_PER_KEY),
         _ => MODES.iter().position(|m| m.0 == name).map(|i| i as u8 + 1),
     }
 }
@@ -55,6 +57,9 @@ pub fn mode_label(name: &str) -> String {
     match name {
         "custom" => "Per-key colours".into(),
         "off" => "Off".into(),
+        "fire" => "Fire".into(),
+        "audio" => "Audio meter".into(),
+        "openrgb" => "OpenRGB".into(),
         n => {
             let s = n.replace('-', " ");
             let mut c = s.chars();
@@ -236,7 +241,7 @@ impl Keyboard {
                 hex(&status)
             ));
         }
-        if !self.is_dry_run() {
+        if !self.is_dry_run() || self.is_simulated() {
             crate::store::mark_written();
             crate::device::record_written(section, data);
         }

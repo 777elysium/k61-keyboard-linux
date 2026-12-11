@@ -117,6 +117,7 @@ fn serve_identity(listener: TcpListener, quit: mpsc::Sender<Report>) {
         let _ = BufReader::new(conn).read_line(&mut line);
         if line.trim() == "quit" {
             eprintln!("helper: asked to quit by a newer KludgeKit build; stopping");
+            crate::shutdown::request(); // a stop, not Quit: the window stays open
             let _ = quit.send(Report::Tray(TrayEvent::Quit));
         }
     }
@@ -219,11 +220,29 @@ pub fn spawn() {
 
 /// Make sure the helper runs (and starts with the computer) exactly when settings need it.
 pub fn sync_with_settings(store: &Store) {
+    if crate::store::simulating().is_some() {
+        return; // a simulation never installs or starts anything
+    }
     let want = store.wants_service();
     set_autostart(want);
     if want {
         spawn();
     } // otherwise it notices the setting and exits by itself
+}
+
+/// Open a simulation window for a layout (no keyboard is touched; see store::simulating).
+pub fn open_simulation(layout_id: &str) -> Result<(), String> {
+    let exe = self_command().ok_or("can't find the KludgeKit program")?;
+    let child = std::process::Command::new(exe).env("KLUDGEKIT_SIMULATE", layout_id)
+        .stdin(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    reap(child);
+    Ok(())
+}
+
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn self_command() -> Option<std::path::PathBuf> {
@@ -423,6 +442,14 @@ pub fn run() -> i32 {
                   if !st.settings.auto_switch { "off" } else if st.settings.switch_on_focus { "by focused window" } else { "by running games" });
     }
     let (tx, rx) = mpsc::channel();
+    // SIGINT/SIGTERM/SIGHUP: stop cleanly (resting frame, finished writes), like Quit.
+    crate::shutdown::install();
+    {
+        let tx = Mutex::new(tx.clone());
+        crate::shutdown::on_request(move || {
+            let _ = tx.lock().map(|t| t.send(Report::Tray(TrayEvent::Quit)));
+        });
+    }
     {
         let tx = tx.clone();
         std::thread::spawn(move || serve_identity(instance, tx));
@@ -498,8 +525,14 @@ pub fn run() -> i32 {
             focused = f;
         }
         if todo.quit {
-            eprintln!("helper: quitting (Quit KludgeKit)");
-            tell_window("quit"); // Quit in the tray closes all of KludgeKit, the window too
+            if crate::shutdown::requested() {
+                eprintln!("helper: stopping (signal or a newer build)");
+            } else {
+                eprintln!("helper: quitting (Quit KludgeKit)");
+                tell_window("quit"); // Quit in the tray closes all of KludgeKit, the window too
+            }
+            crate::shutdown::stop_and_wait(Duration::from_secs(2));
+            eprintln!("helper: stopped");
             return 0;
         }
         if todo.open {
@@ -524,6 +557,7 @@ pub fn run() -> i32 {
             if reason != (None, false) {
                 let _ = apply(Some(&shown), &wanted(&st, &None, false)); // back to normal
             }
+            crate::shutdown::stop_and_wait(Duration::from_secs(2));
             return 0; // turned off in the app
         }
         // Which game profile applies: the focused window's, or a running game's, per Settings.
@@ -534,9 +568,10 @@ pub fn run() -> i32 {
                 *m = w.profile.macros.clone();
             }
         }
+        let showing = showing_profile(&st, &w.profile);
         if let Ok(mut p) = on_keyboard.lock() {
-            if p.as_ref() != Some(&w.profile) {
-                *p = Some(w.profile.clone());
+            if p.as_ref() != Some(&showing) {
+                *p = Some(showing);
             }
         }
         let new_reason = (game_now.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
@@ -668,43 +703,92 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
 /// Flash pressed keys (see reactive.rs). Reads the same key reports as macros, and sends frames
 /// only while something glows, plus one to restore the profile's colours.
 #[cfg(not(windows))]
+/// The profile whose lighting the keyboard shows: normally the wanted one, but Apply in the app
+/// can send another profile without making it active (a preview), and its effects should run.
+fn showing_profile(st: &Store, wanted: &Profile) -> Profile {
+    let Some(light) = crate::device::written(crate::protocol::SEC_LIGHT) else { return wanted.clone() };
+    if wanted.hardware_fingerprints().0 == light {
+        return wanted.clone();
+    }
+    st.profiles.iter().find(|p| p.hardware_fingerprints().0 == light).cloned().unwrap_or_else(|| wanted.clone())
+}
+
+/// The render loop: about 30 frames a second while anything moves. The base layer is the
+/// profile's own colours, or a software effect (Fire, Audio meter, OpenRGB: effects.rs) drawn
+/// over them; reactive keys go on top. A frame is sent only when it differs from the last one,
+/// so with nothing moving there's no USB traffic. On shutdown (shutdown.rs) it finishes the
+/// frame in flight, sends one resting frame with the profile's colours, and lets go of the
+/// keyboard.
 fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
-    use crate::reactive::{base_colours, usage_to_led, Keys, Streamer};
+    use crate::reactive::{base_colours, trigger_for, usage_to_led, Keys, Streamer};
+    crate::shutdown::render_started();
     let mut watch = crate::hidwatch::Watch::new(crate::hidwatch::Hidraw, Duration::from_secs(3));
     let mut keys: std::collections::HashMap<String, Keys> = std::collections::HashMap::new();
     let mut streamer = Streamer::default();
+    let mut effects = crate::effects::Effects::default();
     let mut kb: Option<Keyboard> = None;
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
     let mut quiet_since = Instant::now();
-    let mut was_on: Option<bool> = None;
+    let mut was_on: Option<(bool, String)> = None;
     let mut reported_failure = false;
+    let mut settings = (Instant::now(), Store::load().settings);
+    let mut last_profile: Option<Profile> = None;
     // Gap between the 8 data pages of a frame: 2 ms (RK's own software streams a frame every
     // ~30 ms). KLUDGEKIT_FRAME_PAGE_MS slows it down if a keyboard drops pages.
     let page_gap = Duration::from_millis(std::env::var("KLUDGEKIT_FRAME_PAGE_MS").ok()
         .and_then(|v| v.parse().ok()).unwrap_or(2u64).clamp(1, 10));
     loop {
+        if crate::shutdown::requested() {
+            effects.stop();
+            // Leave the keyboard on the profile's resting colours, not mid-flash or mid-flame.
+            if streamer.showing_frame() {
+                if let Some(rest) = last_profile.as_ref().and_then(base_colours) {
+                    let sent = kb.take().or_else(|| Keyboard::open(None, false, false).ok())
+                        .map(|k| k.send_frame_paced(&rest, page_gap));
+                    eprintln!("lighting: {}", match sent {
+                        Some(Ok(_)) => "sent the resting frame".to_string(),
+                        Some(Err(e)) => format!("couldn't send the resting frame: {}", e),
+                        None => "keyboard not reachable for the resting frame".to_string(),
+                    });
+                }
+            }
+            drop(kb.take()); // closes the device
+            crate::shutdown::render_stopped();
+            loop {
+                std::thread::sleep(Duration::from_secs(60)); // the helper is exiting
+            }
+        }
         let profile = on_keyboard.lock().ok().and_then(|p| p.clone());
         let Some(p) = profile else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
+        if settings.0.elapsed() > Duration::from_secs(3) {
+            settings = (Instant::now(), Store::load().settings);
+        }
         let key = (p.name.clone(), p.keys.clone());
         if map_for.as_ref() != Some(&key) {
             map = usage_to_led(&p);
             map_for = Some(key);
         }
         let on = p.reactive.enabled && crate::reactive::supported_mode(&p.light.mode);
-        if was_on != Some(on) {
+        let animated = crate::store::is_software(&p.light.mode);
+        let state = (on, p.light.mode.clone());
+        if was_on.as_ref() != Some(&state) {
+            if animated {
+                eprintln!("lighting: \"{}\" runs the {} effect", p.name, crate::protocol::mode_label(&p.light.mode));
+            }
             eprintln!("reactive keys: {}", if on {
-                format!("on for \"{}\" (flash {}, fade {} ms{})", p.name, crate::store::color_hex(p.reactive.color),
-                        p.reactive.fade_ms, if p.reactive.ripple { ", ripple" } else { "" })
+                format!("on for \"{}\" (flash {}, fade {} ms{}{})", p.name, crate::store::color_hex(p.reactive.color),
+                        p.reactive.fade_ms, if p.reactive.ripple { ", ripple" } else { "" },
+                        if p.reactive_keys.is_empty() { String::new() } else { format!(", {} keys set individually", p.reactive_keys.len()) })
             } else if p.reactive.enabled {
                 format!("off: \"{}\" uses the {} effect, which runs inside the keyboard", p.name, p.light.mode)
             } else {
                 "off".to_string()
             });
-            was_on = Some(on);
+            was_on = Some(state);
         }
         let polled = watch.poll(|node, report| {
             if !on {
@@ -713,7 +797,10 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             let (down, up) = keys.entry(node.to_string()).or_default().feed(report);
             for u in down {
                 if let Some(led) = map.get(&u) {
-                    streamer.press(*led, p.reactive.ripple);
+                    // a key set to "no trigger" doesn't flash or start a ripple
+                    if let Some(colour) = trigger_for(&p, *led) {
+                        streamer.press(*led, p.reactive.ripple, colour);
+                    }
                 }
             }
             for u in up {
@@ -727,8 +814,12 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             streamer.reset(); // a replugged keyboard shows its own lighting again
             kb = None;
         }
+        let now = Instant::now();
         let base = base_colours(&p);
-        if let Some(frame) = streamer.tick(Instant::now(), base.as_deref(), &p.reactive) {
+        let drawn = base.as_deref().and_then(|b| effects.frame(&p, &settings.1, b, now));
+        let layer = drawn.as_deref().or(base.as_deref());
+        last_profile = Some(p.clone());
+        if let Some(frame) = streamer.tick(now, layer, &p.reactive, drawn.is_some()) {
             if kb.is_none() {
                 kb = Keyboard::open(None, false, false).ok();
             }
@@ -738,7 +829,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             };
             match &sent {
                 Err(e) if !reported_failure => {
-                    eprintln!("reactive keys: sending a frame failed: {}", e);
+                    eprintln!("lighting: sending a frame failed: {}", e);
                     reported_failure = true;
                 }
                 Ok(_) => reported_failure = false,
@@ -752,7 +843,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
         } else if kb.is_some() && quiet_since.elapsed() > Duration::from_secs(5) {
             kb = None; // let go of the device between bursts
         }
-        std::thread::sleep(Duration::from_millis(if on { 8 } else { 100 }));
+        std::thread::sleep(Duration::from_millis(if on || animated { 8 } else { 100 }));
     }
 }
 

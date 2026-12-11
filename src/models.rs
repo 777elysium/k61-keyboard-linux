@@ -142,7 +142,7 @@ pub fn parse(text: &str, builtin: bool) -> Result<Model, String> {
 }
 
 pub fn user_dir() -> std::path::PathBuf {
-    crate::store::config_dir().join("layouts")
+    crate::store::real_config_dir().join("layouts")
 }
 
 /// Problems with user layout files, for `kludgekit report` and `kludgekit layouts`.
@@ -184,11 +184,17 @@ pub fn by_usb(vid: u16, pid: u16) -> Option<&'static Model> {
     all().iter().find(|m| m.usb.contains(&(vid, pid)))
 }
 
-/// The model the app is editing: the plugged-in keyboard's, if the app can write to it, otherwise
-/// the RK61. Worked out once per run.
+/// The model the app is editing: the simulated one (KLUDGEKIT_SIMULATE), else the plugged-in
+/// keyboard's if the app can write to it, otherwise the RK61. Worked out once per run.
 pub fn current() -> &'static Model {
     static CURRENT: OnceLock<&'static Model> = OnceLock::new();
     CURRENT.get_or_init(|| {
+        if let Some(id) = crate::store::simulating() {
+            match by_id(&id) {
+                Some(m) => return m,
+                None => eprintln!("KLUDGEKIT_SIMULATE: no layout \"{}\" (see 'kludgekit layouts'); using {}", id, DEFAULT_ID),
+            }
+        }
         crate::device::detect().into_iter()
             .filter_map(|d| by_usb(d.vid, d.pid))
             .find(|m| m.family.can_write())

@@ -79,8 +79,14 @@ From the command line or a desktop shortcut: `kludgekit macro play 1`.
 On the **Lighting** tab, turn on **Flash keys when I press them**: a pressed key jumps to the
 flash colour (white by default), stays lit while held, and fades back to its own colour (250 ms by
 default, 50–3000 ms). **Ripple** also sends a ring of light out to the neighbouring keys. It works
-with Static, Per-key colours and Off (keys light up out of darkness); the other effects are
-animated inside the keyboard and frames would hide them.
+with Static, Per-key colours, Off (keys light up out of darkness) and the software effects (Fire,
+Audio meter, OpenRGB); the keyboard's built-in effects are animated inside it and frames would
+hide them.
+
+Keys can differ: on **Per-key colours**, switch the **Editing layer** to **Reactive colour** and
+click keys to give them their own flash colour, put them back to the profile default, or set them
+to **disabled / no trigger** so they never flash or start a ripple (Shift, Tab, a held movement
+key). A ripple takes the colour of the key that started it.
 
 The helper reads key presses from the keyboard's own reports (so only this keyboard counts, and no
 extra permission is needed) and streams per-key frames at up to ~30 a second, only while something
@@ -105,10 +111,30 @@ To see which profile each window gets, stop the background helper and run it in 
 `pkill -f "kludgekit[ ]service"; kludgekit service`. (The `[ ]` stops `pkill` from matching its
 own shell.) It logs focus changes, macro plays and reactive keys turning on or off.
 
+## Software effects
+
+Besides the keyboard's built-in effects, the **Effect** list has three that KludgeKit's helper
+draws about 30 times a second over your per-key colours (which also stay on the keyboard as its
+resting colours):
+
+- **Fire**: flames in deep red, orange and gold rise from the bottom row; Speed sets how fast.
+- **Audio meter**: a spectrum of whatever is playing (any output: onboard, USB, Bluetooth,
+  virtual), bass on the left, filling from the bottom row. It records the default output's monitor
+  with `parec` (or `pw-record`), follows you when you switch outputs, and shows just your colours
+  when it's silent or can't record.
+- **OpenRGB**: copies a device or zone from OpenRGB. Turn on OpenRGB's SDK server, pick
+  **Find devices** (default `127.0.0.1:6742`, changeable), then a device and zone. If OpenRGB
+  closes, your colours show until it's back.
+
+Stopping KludgeKit (Quit, logging out, `kill`, Ctrl+C) finishes the frame being sent and puts the
+resting colours back, so keys never stay stuck mid-flash or mid-flame.
+
 ## Applying
 
 Edits only change the preview. **Apply profile** next to the profile name (on every tab) sends the
-profile to the keyboard, and double-clicking a profile in the list does the same. The button shows
+profile to the keyboard without changing which profile is ★ active, so you can try a game
+profile while the default stays active. Double-clicking a profile in the list, or **Use this
+profile**, makes it active and sends it. The button shows
 whether the keyboard matches what's on screen: KludgeKit keeps a fingerprint of the lighting and
 key settings the keyboard last accepted, from the app, the helper or the command line.
 
@@ -151,7 +177,12 @@ colours** gives you the map of the profile you're editing. From the command line
   and `direction` (0 to 3).
 - **lighting.reactive** (optional): `effect` is `flash` or `ripple`; `fade_ms` is 50 to 3000;
   `enabled` defaults to true.
-- **lighting.keys**: key ids (`LShift`, `Caps`) or common names (`LeftShift`, `LeftCtrl`,
+- **lighting.keys** values are a colour, or `{"base": "#FF5A00", "reactive": "#00E5FF"}` for a
+  key's own flash colour (`"reactive": null` = the key never triggers; `"inherit"` = the
+  profile's flash colour; either part can be left out).
+- **lighting.mode** can also be `fire`, `audio` or `openrgb` (with
+  `"openrgb": {"controller": "…", "zone": "…"}`).
+- Keys are named by key ids (`LShift`, `Caps`) or common names (`LeftShift`, `LeftCtrl`,
   `CapsLock`, `Escape`, `KEY_W`, `KeyW`, `Digit1`, `[`). Colours are `#RRGGBB` in any case.
 
 Every problem in the file is listed at once and nothing changes until it's all valid. A profile
@@ -164,6 +195,13 @@ Each keyboard model is described by a JSON layout file: key positions, labels, k
 LED numbers. The built-in ones are in [`layouts/`](layouts/). To work on a new model, put a file in
 `~/.config/kludgekit/layouts/` and check it with `kludgekit layouts`. A file there can add a model
 but never replaces a built-in one.
+
+To try a layout without the keyboard, use **Settings → Test a layout**, or run
+`KLUDGEKIT_SIMULATE=<layout id> kludgekit`. The simulation shows "Simulated" in the connection bar
+and never touches a keyboard: what it "sends" is only recorded, and its profiles are kept in
+`~/.config/kludgekit/simulated/<layout id>/`, apart from your real ones. The connection bar shows
+the model, its USB ID, and **Verified** (checked on a real keyboard, like the RK61 `0c45:8016`) or
+**Experimental**.
 
 ## Build from source
 

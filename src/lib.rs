@@ -4,7 +4,9 @@
 pub mod cli;
 #[cfg(unix)]
 pub mod dbus;
+pub mod audio;
 pub mod device;
+pub mod effects;
 pub mod family;
 pub mod focus;
 pub mod games;
@@ -14,12 +16,14 @@ pub mod json;
 pub mod layer;
 pub mod macros;
 pub mod models;
+pub mod openrgb;
 pub mod perm;
 pub mod presets;
 pub mod protocol;
 pub mod reactive;
 pub mod report;
 pub mod service;
+pub mod shutdown;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod tray;
