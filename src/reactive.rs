@@ -79,6 +79,14 @@ pub fn usage_to_led(p: &Profile) -> HashMap<u8, u8> {
             map.insert(code, k.led);
         }
     }
+    // Codes the keyboard itself substitutes: arrow mode (Fn+Enter) turns Right Alt, /, Menu and
+    // Right Ctrl into arrows; the F-key layer turns 1-= into F1-F12; Fn combinations send Esc,
+    // Delete, Print Screen and the like. Light the key that was physically pressed.
+    for (code, id) in FIRMWARE_LAYERS {
+        if let Some(k) = crate::protocol::key_by_id(id) {
+            map.entry(code).or_insert(k.led);
+        }
+    }
     for (id, target) in &p.keys {
         let (Some(k), Some(rec)) = (crate::protocol::key_by_id(id), crate::protocol::target_record(target)) else { continue };
         match rec {
@@ -98,6 +106,15 @@ pub fn usage_to_led(p: &Profile) -> HashMap<u8, u8> {
     }
     map
 }
+
+/// HID usages the RK61 sends from keys whose own code is something else, and the key that sends them.
+const FIRMWARE_LAYERS: [(u8, &str); 20] = [
+    (0x50, "RAlt"), (0x52, "Slash"), (0x51, "Menu"), (0x4F, "RCtrl"), // arrow mode
+    (0x3A, "1"), (0x3B, "2"), (0x3C, "3"), (0x3D, "4"), (0x3E, "5"), (0x3F, "6"), // F1-F12 layer
+    (0x40, "7"), (0x41, "8"), (0x42, "9"), (0x43, "0"), (0x44, "Minus"), (0x45, "Equal"),
+    (0x29, "Esc"), (0x4C, "Backspace"), // Fn+Esc, Fn+Backspace
+    (0x46, "Y"), (0x49, "H"), // Fn+Y Print Screen, Fn+H Insert
+];
 
 /// Usages held in one key report, including the modifier byte of the 8-byte boot report.
 pub fn held_usages(report: &[u8]) -> Option<Vec<u8>> {
@@ -307,6 +324,15 @@ mod tests {
         assert_eq!(m.get(&0x69), Some(&led("Menu")));
         assert_eq!(m.get(&0xE0), Some(&led("RAlt")));
         assert!(!m.contains_key(&0x39)); // Caps' own code isn't sent any more
+        // Arrow mode and the F-key layer light the key that was pressed.
+        let plain = usage_to_led(&Profile::new("plain"));
+        assert_eq!(plain.get(&0x50), Some(&led("RAlt"))); // Left
+        assert_eq!(plain.get(&0x52), Some(&led("Slash"))); // Up
+        assert_eq!(plain.get(&0x51), Some(&led("Menu"))); // Down
+        assert_eq!(plain.get(&0x4F), Some(&led("RCtrl"))); // Right
+        assert_eq!(plain.get(&0x3A), Some(&led("1"))); // F1
+        // A remap of yours wins over the keyboard's own layers: Caps sends Esc above, so Esc lights Caps.
+        assert_eq!(m.get(&0x29), Some(&led("Caps")));
     }
 
     #[test]

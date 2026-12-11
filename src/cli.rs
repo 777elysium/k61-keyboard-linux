@@ -417,10 +417,8 @@ fn macro_cmd(words: &[String], flags: &std::collections::HashMap<String, String>
                 Err(e) => return fail(e),
             };
             let Some(m) = st.active().macro_slot(n).cloned() else { return fail(format!("macro {} is empty", n)) };
-            if let Some(d) = flags.get("delay").and_then(|d| d.parse::<f32>().ok()) {
-                std::thread::sleep(std::time::Duration::from_secs_f32(d.clamp(0.0, 30.0)));
-            }
-            match crate::uinput::play_script(&m.script) {
+            let delay = flags.get("delay").and_then(|d| d.parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 30.0);
+            match crate::uinput::play_script(&m.script, std::time::Duration::from_secs_f32(delay)) {
                 Ok(()) => 0,
                 Err(e) => fail(e),
             }

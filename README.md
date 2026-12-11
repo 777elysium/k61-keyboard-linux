@@ -86,7 +86,7 @@ The helper reads key presses from the keyboard's own reports (so only this keybo
 extra permission is needed) and streams per-key frames at up to ~30 a second, only while something
 is lit or fading: nothing is sent while you're not typing. Frames aren't stored in the keyboard's
 memory. If keys flicker or show wrong colours, slow the frames down with
-`KLUDGEKIT_FRAME_PAGE_MS=4 kludgekit service`. Command line:
+`pkill -f "kludgekit[ ]service"; KLUDGEKIT_FRAME_PAGE_MS=4 kludgekit service`. Command line:
 `kludgekit reactive on --color ffffff --fade 250 --ripple on`.
 
 ## Game profiles
@@ -101,7 +101,9 @@ Bind a profile to a game on the **Game** tab (program names like `PathOfExile.ex
   keys follow too, but at most once every few seconds, because every switch is written to the
   keyboard's memory.
 
-Run `kludgekit service` in a terminal to see which profile each window gets.
+To see which profile each window gets, stop the background helper and run it in a terminal:
+`pkill -f "kludgekit[ ]service"; kludgekit service`. (The `[ ]` stops `pkill` from matching its
+own shell.) It logs focus changes, macro plays and reactive keys turning on or off.
 
 ## Applying
 

@@ -52,6 +52,24 @@ mod sys {
         file: File,
     }
 
+    /// Wait (up to ~2 s) until /sys lists our input device with an eventN node, plus 400 ms for
+    /// the desktop (libinput/KWin) to start reading it.
+    fn wait_registered(name: &str) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(1600) {
+            let found = std::fs::read_dir("/sys/devices/virtual/input").into_iter().flatten().flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("name")).map(|n| n.trim() == name).unwrap_or(false)
+                    && std::fs::read_dir(e.path()).into_iter().flatten().flatten()
+                        .any(|c| c.file_name().to_string_lossy().starts_with("event"))
+            });
+            if found {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
     fn check(r: c_int, what: &str) -> Result<(), String> {
         if r < 0 {
             Err(format!("{} failed: {}", what, std::io::Error::last_os_error()))
@@ -80,13 +98,15 @@ mod sys {
                 }
                 let mut setup = Setup { bustype: 0x06 /* BUS_VIRTUAL */, vendor: 0x1209, product: 0x4b4b, version: 1,
                                         name: [0; 80], ff_effects_max: 0 };
-                let name = b"KludgeKit macros";
-                setup.name[..name.len()].copy_from_slice(name);
+                // One name per process, so we can find exactly our device in /sys below.
+                let name = format!("KludgeKit macros {}", std::process::id());
+                setup.name[..name.len().min(79)].copy_from_slice(&name.as_bytes()[..name.len().min(79)]);
                 check(ioctl(fd, UI_DEV_SETUP, &setup as *const Setup), "UI_DEV_SETUP")?;
                 check(ioctl(fd, UI_DEV_CREATE), "UI_DEV_CREATE")?;
             }
-            // Give the desktop a moment to notice the new keyboard before the first key press.
-            std::thread::sleep(Duration::from_millis(300));
+            // Keys sent before the desktop has picked the new keyboard up are lost, so wait until
+            // the kernel lists it with an event node, then a little longer for the compositor.
+            wait_registered(&format!("KludgeKit macros {}", std::process::id()));
             Ok(VirtualKeyboard { file })
         }
 
@@ -118,6 +138,8 @@ mod sys {
 
     impl Drop for VirtualKeyboard {
         fn drop(&mut self) {
+            // Let the desktop read the last key releases before the device disappears.
+            std::thread::sleep(Duration::from_millis(300));
             // Destroying the device also makes the kernel release any key it still reports as
             // down, so even a write failure that skipped our own clean-up can't leave one stuck.
             unsafe {
@@ -169,8 +191,14 @@ impl VirtualKeyboard {
     }
 }
 
-/// Type a macro script once with a fresh virtual keyboard (CLI and the window's Test button).
-pub fn play_script(script: &str) -> Result<(), String> {
+/// Type a macro script once with a fresh virtual keyboard (`kludgekit macro play`). The keyboard
+/// is created first, so the desktop has picked it up by the time `delay` is over.
+pub fn play_script(script: &str, delay: std::time::Duration) -> Result<(), String> {
     let steps = crate::macros::parse(script)?;
-    VirtualKeyboard::new()?.play(&crate::macros::actions(&steps), &std::sync::atomic::AtomicBool::new(false)).map(|_| ())
+    let started = std::time::Instant::now();
+    let mut kb = VirtualKeyboard::new()?;
+    if let Some(rest) = delay.checked_sub(started.elapsed()) {
+        std::thread::sleep(rest);
+    }
+    kb.play(&crate::macros::actions(&steps), &std::sync::atomic::AtomicBool::new(false)).map(|_| ())
 }

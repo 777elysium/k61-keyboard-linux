@@ -446,12 +446,17 @@ pub fn summary(script: &str) -> String {
         Ok(s) => {
             let texts = s.iter().filter(|x| matches!(x, Step::Text(_))).count();
             let combos = s.iter().filter(|x| matches!(x, Step::Combo(..))).count();
+            let waits: u32 = s.iter().map(|x| if let Step::Wait(ms) = x { *ms } else { 0 }).sum();
+            let n_waits = s.iter().filter(|x| matches!(x, Step::Wait(_))).count();
             let mut parts = Vec::new();
             if texts > 0 {
                 parts.push(format!("{} text", texts));
             }
             if combos > 0 {
                 parts.push(format!("{} key press{}", combos, if combos == 1 { "" } else { "es" }));
+            }
+            if n_waits > 0 {
+                parts.push(format!("{} wait{} ({} ms)", n_waits, if n_waits == 1 { "" } else { "s" }, waits));
             }
             parts.join(", ")
         }
@@ -663,6 +668,12 @@ mod tests {
         k.fail_at = Some(7);
         assert!(play_repeating(&mut k, &acts, &AtomicBool::new(false), GAP, std::time::Duration::ZERO, None).is_err());
         assert!(k.down.is_empty());
+    }
+
+    #[test]
+    fn summary_counts_every_kind_of_step() {
+        assert_eq!(summary("text hi\nwait 500\nkeys enter\nwait 250"), "1 text, 1 key press, 2 waits (750 ms)");
+        assert_eq!(summary(""), "empty");
     }
 
     #[test]

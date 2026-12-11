@@ -46,6 +46,24 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// A fingerprint of the settings files (names, sizes, modification times), so the window can tell
+/// when the command line or the helper changed them and reload instead of overwriting them.
+pub fn disk_stamp() -> u64 {
+    let dir = config_dir();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("profiles")).into_iter().flatten().flatten()
+        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    files.push(dir.join("settings.json"));
+    files.sort();
+    let mut text = String::new();
+    for f in files {
+        if let Ok(m) = std::fs::metadata(&f) {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            text.push_str(&format!("{}|{}|{};", f.display(), m.len(), t));
+        }
+    }
+    crate::device::fingerprint(text.as_bytes())
+}
+
 /// Marker: KludgeKit has written settings to a keyboard on this computer at least once. Until then
 /// the helper leaves the keyboard alone at login, so a fresh install never overwrites lighting the
 /// user hasn't chosen in the app.

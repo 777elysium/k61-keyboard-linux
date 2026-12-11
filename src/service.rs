@@ -52,7 +52,11 @@ fn open_app() {
     if let Some(exe) = self_command() {
         let mut cmd = std::process::Command::new(exe);
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let _ = hide_window(&mut cmd).spawn();
+        if let Ok(mut child) = hide_window(&mut cmd).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait(); // no dead process left behind when the window closes
+            });
+        }
     }
 }
 
@@ -61,9 +65,31 @@ fn open_app() {
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
-        let exe = std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
-        format!("kludgekit {} {:016x}", env!("CARGO_PKG_VERSION"), crate::device::fingerprint(&exe))
+        let path = std::env::current_exe().ok();
+        let exe = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        format!("kludgekit {} {:016x} {}", env!("CARGO_PKG_VERSION"), crate::device::fingerprint(&exe), exe_time(path.as_deref()))
     })
+}
+
+/// When a program file was built (its modification time, in seconds), 0 if unknown.
+fn exe_time(p: Option<&std::path::Path>) -> u64 {
+    p.and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Should this build replace the running helper? Only if that one is older: an identity line from
+/// a build before this check (fewer fields) or a program file built earlier than ours. A helper
+/// someone started from a newer build is left alone.
+fn should_replace(running: &str, ours: &str) -> bool {
+    if running == ours {
+        return false;
+    }
+    let time = |id: &str| id.split_whitespace().nth(3).and_then(|t| t.parse::<u64>().ok());
+    match (time(running), time(ours)) {
+        (None, _) => true,                 // a build from before build times were reported: older
+        (Some(r), Some(o)) => r < o,       // older program file
+        (Some(_), None) => false,
+    }
 }
 
 /// The running helper's build id. Some("") for a helper too old to say; None if none runs.
@@ -90,6 +116,7 @@ fn serve_identity(listener: TcpListener, quit: mpsc::Sender<Report>) {
         let mut line = String::new();
         let _ = BufReader::new(conn).read_line(&mut line);
         if line.trim() == "quit" {
+            eprintln!("helper: asked to quit by a newer KludgeKit build; stopping");
             let _ = quit.send(Report::Tray(TrayEvent::Quit));
         }
     }
@@ -167,9 +194,12 @@ pub fn is_running() -> bool {
 /// Start the helper as its own process (no-op if it's already running).
 pub fn spawn() {
     match running_build() {
-        Some(b) if b == build_id() => return, // this build's helper is already running
-        Some(_) => stop_old_helper(),          // an older build's: replace it
-        None if is_running() => stop_old_helper(),
+        Some(b) if !should_replace(&b, build_id()) => return, // this build's, or a newer one
+        Some(b) => {
+            eprintln!("Replacing an older KludgeKit helper ({}) with this build ({}).",
+                      if b.is_empty() { "too old to say" } else { b.as_str() }, build_id());
+            stop_old_helper();
+        }
         None => {}
     }
     if let Some(exe) = self_command() {
@@ -178,7 +208,12 @@ pub fn spawn() {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let _ = hide_window(&mut cmd).spawn();
+        if let Ok(mut child) = hide_window(&mut cmd).spawn() {
+            // Collect its exit status when it stops, so it doesn't linger as a dead process.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -377,7 +412,7 @@ fn apply_unlocked(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
 
 pub fn run() -> i32 {
     let Ok(instance) = TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) else {
-        eprintln!("A KludgeKit helper is already running ({}). Stop it first: pkill -f \"kludgekit service\"",
+        eprintln!("A KludgeKit helper is already running ({}). Stop it first: pkill -f \"kludgekit[ ]service\"",
                   running_build().filter(|b| !b.is_empty()).unwrap_or_else(|| "an older build".into()));
         return 0;
     };
@@ -463,6 +498,7 @@ pub fn run() -> i32 {
             focused = f;
         }
         if todo.quit {
+            eprintln!("helper: quitting (Quit KludgeKit)");
             tell_window("quit"); // Quit in the tray closes all of KludgeKit, the window too
             return 0;
         }
@@ -614,12 +650,14 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
             let proc_ = crate::focus::process_of(&w);
             let p = crate::focus::profile_for(&st.profiles, &w, proc_.clone()).map(|p| p.name.clone());
             crate::focus::record(&w, proc_.as_ref(), p.as_deref());
-            if last.as_ref() == Some(&p) {
+            let changed = last.as_ref() != Some(&p);
+            eprintln!("focus: \"{}\" (pid {}) -> {}{}", w.class, w.pid,
+                      p.as_deref().map(|n| format!("profile \"{}\"", n)).unwrap_or_else(|| "the active profile".into()),
+                      if changed { "" } else { " (no change)" });
+            if !changed {
                 return true;
             }
             last = Some(p.clone());
-            eprintln!("focus: \"{}\" (pid {}) -> {}", w.class, w.pid,
-                      p.as_deref().map(|n| format!("profile \"{}\"", n)).unwrap_or_else(|| "the active profile".into()));
             tx.send(Report::Focus(p)).is_ok()
         },
     );
@@ -639,6 +677,8 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
     let mut quiet_since = Instant::now();
+    let mut was_on: Option<bool> = None;
+    let mut reported_failure = false;
     // Gap between the 8 data pages of a frame: 2 ms (RK's own software streams a frame every
     // ~30 ms). KLUDGEKIT_FRAME_PAGE_MS slows it down if a keyboard drops pages.
     let page_gap = Duration::from_millis(std::env::var("KLUDGEKIT_FRAME_PAGE_MS").ok()
@@ -655,6 +695,17 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             map_for = Some(key);
         }
         let on = p.reactive.enabled && crate::reactive::supported_mode(&p.light.mode);
+        if was_on != Some(on) {
+            eprintln!("reactive keys: {}", if on {
+                format!("on for \"{}\" (flash {}, fade {} ms{})", p.name, crate::store::color_hex(p.reactive.color),
+                        p.reactive.fade_ms, if p.reactive.ripple { ", ripple" } else { "" })
+            } else if p.reactive.enabled {
+                format!("off: \"{}\" uses the {} effect, which runs inside the keyboard", p.name, p.light.mode)
+            } else {
+                "off".to_string()
+            });
+            was_on = Some(on);
+        }
         let polled = watch.poll(|node, report| {
             if !on {
                 return;
@@ -681,8 +732,19 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             if kb.is_none() {
                 kb = Keyboard::open(None, false, false).ok();
             }
-            let sent = kb.as_ref().map(|k| k.send_frame_paced(&frame, page_gap).is_ok()).unwrap_or(false);
-            if !sent {
+            let sent = match kb.as_ref() {
+                Some(k) => k.send_frame_paced(&frame, page_gap),
+                None => Err("keyboard not found or no access".into()),
+            };
+            match &sent {
+                Err(e) if !reported_failure => {
+                    eprintln!("reactive keys: sending a frame failed: {}", e);
+                    reported_failure = true;
+                }
+                Ok(_) => reported_failure = false,
+                _ => {}
+            }
+            if sent.is_err() {
                 kb = None;
                 streamer.reset();
             }
@@ -727,13 +789,23 @@ fn macro_thread(current: Arc<Mutex<Vec<Macro>>>) {
         }
         for (slot, pressed) in events {
             let m = current.lock().ok().and_then(|m| m.iter().find(|m| m.slot == slot).cloned());
-            let Some(m) = m else { continue };
+            let Some(m) = m else {
+                if pressed {
+                    eprintln!("macro key {} pressed, but macro {} is empty in the profile on the keyboard", crate::macros::trigger_name(slot), slot);
+                }
+                continue;
+            };
             match runner.event(slot, pressed, m.mode, playing.load(Ordering::SeqCst)) {
-                Some(crate::macros::Command::Stop) => cancel.store(true, Ordering::SeqCst),
+                Some(crate::macros::Command::Stop) => {
+                    eprintln!("macro: stopping");
+                    cancel.store(true, Ordering::SeqCst)
+                }
                 Some(crate::macros::Command::Start { repeat, .. }) => {
                     if playing.swap(true, Ordering::SeqCst) {
                         continue;
                     }
+                    eprintln!("macro {} \"{}\": playing{}", slot, m.name,
+                              if repeat { format!(" ({}, every {} ms)", m.mode.id(), m.repeat_ms) } else { String::new() });
                     cancel.store(false, Ordering::SeqCst);
                     let (keyboard, playing, cancel) = (keyboard.clone(), playing.clone(), cancel.clone());
                     let interval = if repeat { Some(Duration::from_millis(m.repeat_ms as u64)) } else { None };
@@ -840,6 +912,17 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::{fold_reports, is_old_helper, may_write, plug_check, Report, TrayEvent, MIN_GAP};
+
+    #[test]
+    fn only_older_helpers_are_replaced() {
+        use super::should_replace;
+        let ours = "kludgekit 0.2.0 aaaa 2000";
+        assert!(!should_replace(ours, ours));
+        assert!(should_replace("", ours)); // too old to answer
+        assert!(should_replace("kludgekit 0.1.0 bbbb", ours)); // from before build times were sent
+        assert!(should_replace("kludgekit 0.1.0 bbbb 1000", ours)); // older program file
+        assert!(!should_replace("kludgekit 0.2.0 cccc 3000", ours)); // a newer build someone started
+    }
 
     #[test]
     fn recognises_helpers_from_older_builds_only() {

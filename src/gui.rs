@@ -80,6 +80,9 @@ struct App {
     focus_status: (String, Vec<kludgekit::focus::Seen>),
     /// "show" / "quit" from a second launch or the tray.
     commands: Option<Receiver<String>>,
+    /// The settings files as of our last load or save; anything else changing them means reload.
+    disk_stamp: u64,
+    disk_checked: std::time::Instant,
     focus_read: std::time::Instant,
     note_text: String,
     macro_slot: u8,
@@ -151,6 +154,8 @@ impl App {
             written_read: std::time::Instant::now() - Duration::from_secs(10),
             focus_status: (String::new(), Vec::new()),
             commands: None,
+            disk_stamp: kstore::disk_stamp(),
+            disk_checked: std::time::Instant::now(),
             focus_read: std::time::Instant::now() - Duration::from_secs(10),
             note_text: String::new(),
             macro_slot: 1,
@@ -222,9 +227,45 @@ impl App {
         &self.store.profiles[self.sel]
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.store.save() {
-            self.say(format!("Couldn't save settings: {}", e), true);
+    /// Save settings. False (and nothing written) if they changed elsewhere; they're reloaded.
+    fn save(&mut self) -> bool {
+        // Never write over changes made elsewhere: pick them up first.
+        if kstore::disk_stamp() != self.disk_stamp {
+            self.reload_from_disk();
+            self.say("Settings were changed outside this window (command line or helper), so they were reloaded. \
+                      Please make your last change again.", true);
+            return false;
+        }
+        let ok = match self.store.save() {
+            Ok(()) => true,
+            Err(e) => {
+                self.say(format!("Couldn't save settings: {}", e), true);
+                false
+            }
+        };
+        self.disk_stamp = kstore::disk_stamp();
+        ok
+    }
+
+    /// Load settings and profiles again, keeping the same profile selected if it still exists.
+    fn reload_from_disk(&mut self) {
+        let name = self.profile().name.clone();
+        self.store = Store::load();
+        self.sel = self.store.profiles.iter().position(|p| p.name == name).unwrap_or(0);
+        self.remap_key = None;
+        self.load_bind_text();
+        self.disk_stamp = kstore::disk_stamp();
+    }
+
+    /// Every second: if the files changed under us, reload so the window shows what's saved.
+    fn check_disk(&mut self) {
+        if self.disk_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.disk_checked = std::time::Instant::now();
+        if kstore::disk_stamp() != self.disk_stamp {
+            self.reload_from_disk();
+            self.say("Settings changed outside this window; showing the saved version.", false);
         }
     }
 
@@ -243,7 +284,9 @@ impl App {
     /// Make the selected profile the active one and send (part of) it to the keyboard.
     fn activate(&mut self, cmd: fn(Profile) -> Cmd) {
         self.store.settings.active = self.profile().name.clone();
-        self.save();
+        if !self.save() {
+            return; // reloaded from disk: don't send anything the user hasn't seen
+        }
         let p = self.profile().clone();
         self.send(cmd(p), "Sending to the keyboard\u{2026}");
     }
@@ -1350,6 +1393,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.check_disk();
         let cmds: Vec<String> = self.commands.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for c in cmds {
             let ctx = ui.ctx();
