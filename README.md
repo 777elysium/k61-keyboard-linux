@@ -67,7 +67,33 @@ helper runs on this computer (it starts at login), not on another computer or be
 F13 and F20–F23 are never used, because the standard Linux keymap uses them for opening Settings,
 muting the microphone and the touchpad. Text is typed as on a US keyboard layout.
 
+Each macro runs **once** per press, **repeats while held**, or **toggles a loop** on and off,
+with a pause between rounds you choose (150 ms by default). Pressing a macro key while a macro is
+playing stops it, and every key the macro was holding is released, even if the keyboard is
+unplugged halfway.
+
 From the command line or a desktop shortcut: `kludgekit macro play 1`.
+
+## Game profiles
+
+Bind a profile to a game on the **Game** tab (program names like `PathOfExile.exe`, `soh.exe` or
+`openmw`, or Steam AppIDs). Then choose when it applies:
+
+- **while the game is running**, or
+- **while its window has focus (KDE Plasma)**: alt-tab out and your ★ active profile comes back.
+  KludgeKit loads a small KWin script that tells it which window has focus (KWin scripting over
+  D-Bus); it only accepts those reports from KWin itself. Macros switch instantly. Lighting and
+  keys follow too, but at most once every few seconds, because every switch is written to the
+  keyboard's memory.
+
+Run `kludgekit service` in a terminal to see which profile each window gets.
+
+## Applying
+
+Edits only change the preview. **Apply profile** next to the profile name (on every tab) sends the
+profile to the keyboard, and double-clicking a profile in the list does the same. The button shows
+whether the keyboard matches what's on screen: KludgeKit keeps a fingerprint of the lighting and
+key settings the keyboard last accepted, from the app, the helper or the command line.
 
 ## Exact colours
 
@@ -123,6 +149,10 @@ sent to the RK61), and `sh build-appimage.sh` builds the AppImage.
 - The app never sends firmware commands. Keys acting up? **Keys → Reset all keys**. Full factory
   reset: hold Fn + Space for 3 seconds.
 - Command line: `kludgekit --help`.
+- Fn-layer remapping and reactive (per-keypress) lighting aren't possible yet: the keyboard
+  handles Fn internally, and its Fn-layer and animation formats aren't known. `kludgekit
+  frame-test` sends a single per-key frame to find out whether frames are stored in the
+  keyboard's memory, which decides whether reactive lighting can be done safely.
 
 ## License
 
