@@ -140,10 +140,10 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 Some("use") => {
                     let name = words[2..].join(" ");
                     let Some(p) = st.get(&name).cloned() else { return fail(format!("no profile called \"{}\"", name)) };
-                    let r = open().and_then(|kb| {
+                    let r = device::exclusive(|| open().and_then(|kb| {
                         kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
                         kb.set_keymap(&p.keymap())
-                    });
+                    }));
                     if let Err(e) = r {
                         return fail(e);
                     }

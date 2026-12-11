@@ -116,13 +116,48 @@ impl Drop for Keyboard {
     }
 }
 
-/// A lock file so the app window and the background dimmer never talk to the keyboard at once.
-pub(crate) fn device_lock() -> Option<std::fs::File> {
-    let dir = crate::store::config_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("device.lock")).ok()?;
-    f.lock().ok()?;
-    Some(f) // unlocked when dropped
+thread_local! {
+    /// This thread already holds the device lock (inside `exclusive`).
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds the device lock until dropped (a no-op guard when this thread already holds it).
+pub(crate) struct LockGuard {
+    _file: Option<std::fs::File>,
+    outer: bool,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        if self.outer {
+            HOLDING.with(|h| h.set(false));
+        }
+    }
+}
+
+/// Take a lock file, waiting for it. Separate opens of the file exclude each other, so the app
+/// window, the helper and the command line never interleave their packets.
+pub(crate) fn lock_file(path: &std::path::Path) -> LockGuard {
+    if HOLDING.with(|h| h.get()) {
+        return LockGuard { _file: None, outer: false }; // re-entered from inside `exclusive`
+    }
+    let file = path.parent().and_then(|d| std::fs::create_dir_all(d).ok())
+        .and_then(|_| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok())
+        .filter(|f| f.lock().is_ok());
+    HOLDING.with(|h| h.set(true));
+    LockGuard { _file: file, outer: true }
+}
+
+/// The lock for one write section.
+pub(crate) fn device_lock() -> LockGuard {
+    lock_file(&crate::store::config_dir().join("device.lock"))
+}
+
+/// Run several writes as one unit (lighting and keys of a profile, say), so another process can't
+/// slip its own write in between and leave the keyboard with half of each.
+pub fn exclusive<T>(f: impl FnOnce() -> T) -> T {
+    let _g = device_lock();
+    f()
 }
 
 /// Interfaces of keyboards the app can write to (the Sonix RK61), config interface first.
@@ -535,5 +570,45 @@ mod scan_tests {
         assert_eq!(super::sys::parse_hid_id(u), Some((3, 0x0C45, 0x8016)));
         assert_eq!(super::sys::parse_hid_id("HID_ID=0005:0000258A:0000004A"), Some((5, 0x258A, 0x004A)));
         assert_eq!(super::sys::parse_hid_id("HID_NAME=x"), None);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod lock_tests {
+    use std::sync::{Arc, Mutex};
+
+    /// Two writers (separate opens of the lock file, like the app and the helper) each send a
+    /// whole "profile" of 3 sections with 20 pages: no page of one may land inside the other's.
+    #[test]
+    fn writers_never_interleave_and_nested_locks_dont_deadlock() {
+        let path = std::env::temp_dir().join(format!("kk-lock-{}.lock", std::process::id()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writers: Vec<_> = (0..4).map(|w| {
+            let (log, path) = (log.clone(), path.clone());
+            std::thread::spawn(move || {
+                for round in 0..5 {
+                    let _whole = super::lock_file(&path); // the profile as one unit
+                    for section in 0..3 {
+                        let _inner = super::lock_file(&path); // write_section's own lock, nested
+                        for page in 0..20 {
+                            log.lock().unwrap().push((w, round, section, page));
+                            if page % 7 == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                    }
+                }
+            })
+        }).collect();
+        for t in writers {
+            t.join().unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 4 * 5 * 3 * 20);
+        for chunk in log.chunks(60) {
+            let (w, r) = (chunk[0].0, chunk[0].1);
+            assert!(chunk.iter().all(|e| e.0 == w && e.1 == r), "a profile write was interleaved");
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

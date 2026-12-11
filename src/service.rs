@@ -184,6 +184,34 @@ fn idle_thread(tx: mpsc::Sender<Report>) {
     }
 }
 
+/// What a batch of queued reports asks for. Game and idle state are updated in place; of several
+/// profile picks from the tray only the last counts.
+#[derive(Debug, Default, PartialEq)]
+struct Todo {
+    open: bool,
+    quit: bool,
+    choose: Option<String>,
+}
+
+fn fold_reports(reports: Vec<Report>, game: &mut Option<String>, idle: &mut bool) -> Todo {
+    let mut t = Todo::default();
+    for r in reports {
+        match r {
+            Report::Game(g) => *game = g,
+            Report::Idle(i) => *idle = i,
+            Report::Tray(TrayEvent::Open) => t.open = true,
+            Report::Tray(TrayEvent::Quit) => t.quit = true,
+            Report::Tray(TrayEvent::UseProfile(n)) => t.choose = Some(n),
+        }
+    }
+    t
+}
+
+/// Rate limit for the helper's own writes (every write is stored in the keyboard).
+fn may_write(starts_dimming: bool, since_write: Duration, since_dim: Duration) -> bool {
+    since_write >= MIN_GAP && !(starts_dimming && since_dim < MIN_DIM_GAP)
+}
+
 /// (keyboard arrived, retry due): arrived = a non-empty set of nodes that differs from the last
 /// look (plugged in, or back under new node numbers after sleep); the retry only while plugged in.
 fn plug_check(before: &[String], now: &[String], retry_at: Option<Instant>, t: Instant) -> (bool, bool) {
@@ -211,6 +239,10 @@ fn wanted(st: &Store, game: &Option<String>, idle: bool) -> Wanted {
 }
 
 fn apply(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
+    crate::device::exclusive(|| apply_unlocked(prev, w))
+}
+
+fn apply_unlocked(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
     let kb = Keyboard::open(None, false, false)?;
     let mut light = w.profile.light.to_light();
     if let Some(b) = w.dimmed_to {
@@ -275,27 +307,37 @@ pub fn run() -> i32 {
     let mut last_write = Instant::now() - Duration::from_secs(3600);
     let mut last_dim = last_write;
     loop {
+        // Take everything that's queued, so a burst (tray clicks, a game flickering open and
+        // shut) becomes one decision about the newest state instead of one write per event.
+        let mut queued = Vec::new();
         match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Report::Game(g)) => game = g,
-            Ok(Report::Idle(i)) => idle = i,
-            Ok(Report::Tray(TrayEvent::Open)) => open_app(),
-            Ok(Report::Tray(TrayEvent::Quit)) => return 0,
-            Ok(Report::Tray(TrayEvent::UseProfile(name))) => {
-                // An explicit choice, like picking it in the app: save it and show it now.
-                // (While a game profile is in use, it takes over again when the game closes.)
-                let mut st = Store::load();
-                if st.has(&name) && st.settings.active != name {
-                    st.settings.active = name;
-                    let _ = st.save();
-                    let w = wanted(&st, &game, idle);
-                    if apply(Some(&shown), &w).is_ok() {
-                        last_write = Instant::now();
-                        shown = w;
-                    }
-                }
-            }
+            Ok(r) => queued.push(r),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return 1,
+        }
+        while let Ok(r) = rx.try_recv() {
+            queued.push(r);
+        }
+        let todo = fold_reports(queued, &mut game, &mut idle);
+        if todo.quit {
+            return 0;
+        }
+        if todo.open {
+            open_app();
+        }
+        if let Some(name) = todo.choose {
+            // An explicit choice, like picking it in the app: save it and show it now.
+            // (While a game profile is in use, it takes over again when the game closes.)
+            let mut st = Store::load();
+            if st.has(&name) && st.settings.active != name {
+                st.settings.active = name;
+                let _ = st.save();
+                let w = wanted(&st, &game, idle);
+                if apply(Some(&shown), &w).is_ok() {
+                    last_write = Instant::now();
+                    shown = w;
+                }
+            }
         }
         let st = Store::load();
         if !st.wants_service() {
@@ -354,7 +396,7 @@ pub fn run() -> i32 {
             continue;
         }
         let starts_dimming = new_reason.1 && !reason.1 && new_reason.0 == reason.0;
-        if last_write.elapsed() < MIN_GAP || (starts_dimming && last_dim.elapsed() < MIN_DIM_GAP) {
+        if !may_write(starts_dimming, last_write.elapsed(), last_dim.elapsed()) {
             continue; // try again on the next round
         }
         if apply(Some(&shown), &w).is_ok() {
@@ -498,7 +540,7 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use super::plug_check;
+    use super::{fold_reports, may_write, plug_check, Report, TrayEvent, MIN_GAP};
     use std::time::{Duration, Instant};
 
     fn v(n: &[&str]) -> Vec<String> {
@@ -518,5 +560,43 @@ mod tests {
         assert_eq!(plug_check(&kb, &kb, retry, t), (false, false)); // not yet
         assert_eq!(plug_check(&kb, &kb, retry, t + Duration::from_secs(4)), (false, true));
         assert_eq!(plug_check(&kb, &[], retry, t + Duration::from_secs(4)), (false, false)); // gone again
+    }
+
+    #[test]
+    fn a_burst_of_tray_clicks_becomes_one_switch_to_the_last_pick() {
+        let (mut game, mut idle) = (None, false);
+        let burst: Vec<Report> = (0..50).map(|i| {
+            Report::Tray(TrayEvent::UseProfile(if i % 2 == 0 { "PoE 2".into() } else { "Ship of Harkinian".into() }))
+        }).chain([Report::Game(Some("PoE 2".into())), Report::Idle(true), Report::Game(None)]).collect();
+        let t = fold_reports(burst, &mut game, &mut idle);
+        assert_eq!(t.choose.as_deref(), Some("Ship of Harkinian"));
+        assert_eq!((game, idle, t.quit), (None, true, false));
+    }
+
+    /// A game window flickering open and shut every half second for 30 s, with the helper looking
+    /// every 2 s: writes stay at least MIN_GAP apart, and the final state lands soon after.
+    #[test]
+    fn a_flickering_game_is_rate_limited_and_settles_on_the_final_state() {
+        let step = Duration::from_millis(500);
+        let mut now = Duration::ZERO;
+        let mut last_write: Option<Duration> = None;
+        let (mut shown, mut writes) = (false, Vec::new());
+        while now < Duration::from_secs(45) {
+            let running = now < Duration::from_secs(30) && (now.as_millis() / 500) % 2 == 0;
+            let looked = now.as_millis() % 2000 == 0; // the helper's 2 s loop
+            if looked && running != shown {
+                let since = last_write.map(|t| now - t).unwrap_or(Duration::from_secs(3600));
+                if may_write(false, since, Duration::from_secs(3600)) {
+                    shown = running;
+                    last_write = Some(now);
+                    writes.push(now);
+                }
+            }
+            now += step;
+        }
+        assert!(writes.windows(2).all(|w| w[1] - w[0] >= MIN_GAP), "{:?}", writes);
+        assert!(!shown, "ended showing the game profile after the game closed");
+        assert!(*writes.last().unwrap() <= Duration::from_secs(30) + MIN_GAP + Duration::from_secs(2));
+        assert!(writes.len() <= 30 / MIN_GAP.as_secs() as usize + 2);
     }
 }

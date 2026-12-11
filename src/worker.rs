@@ -70,8 +70,10 @@ fn run(cmd: Cmd) -> Event {
     let open = || Keyboard::open(None, false, false);
     let r: Result<Event, String> = match cmd {
         Cmd::Apply(p) => open().and_then(|kb| {
-            kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
-            kb.set_keymap(&p.keymap())?;
+            device::exclusive(|| -> Result<(), String> {
+                kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
+                kb.set_keymap(&p.keymap())
+            })?;
             Ok(Event::Done(format!("Sent \u{201c}{}\u{201d} to the keyboard \u{2713}", p.name)))
         }),
         Cmd::Lighting(p) => open().and_then(|kb| {
