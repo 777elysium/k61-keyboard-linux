@@ -83,17 +83,44 @@ with Static, Per-key colours, Off (keys light up out of darkness) and the softwa
 Audio meter, OpenRGB); the keyboard's built-in effects are animated inside it and frames would
 hide them.
 
+**Style** sets what a press does:
+
+| Style | What you see |
+| --- | --- |
+| Flash | the key lights up and fades back |
+| Ripple | a ring of light spreads to the neighbouring keys |
+| Crosshair beam | a fading cross along the key's row and column |
+| Heatmap / combo | each press heats the key up (brighter, then towards red); it cools down over **Heat decay** |
+| Neighbour sparkle | the key and 1–2 random neighbours (within 1.2 keys) light up with a short trail |
+| Latch toggle | each press turns a lasting highlight on or off (Caps Lock, crouch, aim) |
+| Cooldown timer | a press starts a countdown: dim red pulse, then it blinks bright when ready (presses while it counts are ignored) |
+
 Keys can differ: on **Per-key colours**, switch the **Editing layer** to **Reactive colour** and
-click keys to give them their own flash colour, put them back to the profile default, or set them
-to **disabled / no trigger** so they never flash or start a ripple (Shift, Tab, a held movement
-key). A ripple takes the colour of the key that started it.
+click keys to give them their own colour or their own style (a latch on Caps Lock, an 8-second
+cooldown on Q), put them back to the profile default, or set them to **disabled / no trigger** so
+they never trigger any style (Shift, Tab, a held movement key). A key's own colour replaces the
+style's colour, ripples and beams included. Latches, cooldowns and heat end when the profile
+changes or KludgeKit stops, so the keyboard is left on its plain colours.
+
+In a profile file (see Importing a profile):
+
+```json
+"reactive": {"effect": "crosshair", "color": "#FFFFFF", "fade_ms": 350, "decay_ms": 2000, "cooldown_s": 5},
+"keys": {
+  "Q": {"base": "#3050FF", "reactive": {"style": "cooldown", "cooldown_s": 8}},
+  "CapsLock": {"reactive": {"style": "latch", "color": "#FFB000"}},
+  "W": {"reactive": {"style": "heatmap", "color": "#00E5FF"}},
+  "LeftShift": {"reactive": null}
+}
+```
 
 The helper reads key presses from the keyboard's own reports (so only this keyboard counts, and no
 extra permission is needed) and streams per-key frames at up to ~30 a second, only while something
 is lit or fading: nothing is sent while you're not typing. Frames aren't stored in the keyboard's
 memory. If keys flicker or show wrong colours, slow the frames down with
 `pkill -f "kludgekit[ ]service"; KLUDGEKIT_FRAME_PAGE_MS=4 kludgekit service`. Command line:
-`kludgekit reactive on --color ffffff --fade 250 --ripple on`.
+`kludgekit reactive on --color ffffff --fade 250 --style ripple` (also `--decay MS` and
+`--cooldown SECONDS`).
 
 ## Game profiles
 
@@ -183,11 +210,13 @@ colours** gives you the map of the profile you're editing. From the command line
 - **lighting**: `mode` is `per_key`, `off` or an effect (`kludgekit modes`); `base_color` fills
   every key you don't list (required for `per_key`); optional `brightness` and `speed` (0 to 15)
   and `direction` (0 to 3).
-- **lighting.reactive** (optional): `effect` is `flash` or `ripple`; `fade_ms` is 50 to 3000;
-  `enabled` defaults to true.
-- **lighting.keys** values are a colour, or `{"base": "#FF5A00", "reactive": "#00E5FF"}` for a
-  key's own flash colour (`"reactive": null` = the key never triggers; `"inherit"` = the
-  profile's flash colour; either part can be left out).
+- **lighting.reactive** (optional): `effect` is `flash`, `ripple`, `crosshair`, `heatmap`,
+  `sparkle`, `latch` or `cooldown`; `fade_ms` is 50 to 3000; `decay_ms` (heatmap) 200 to 10000;
+  `cooldown_s` 0.5 to 600; `enabled` defaults to true.
+- **lighting.keys** values are a colour, or `{"base": "#FF5A00", "reactive": …}` where
+  `reactive` is a colour, `null` (the key never triggers), `"inherit"` (the profile's), or
+  `{"color": "#00E5FF", "style": "latch", "cooldown_s": 8}` (any part; a cooldown time on its
+  own makes it a cooldown key). Either `base` or `reactive` can be left out.
 - **lighting.mode** can also be `fire`, `audio` or `openrgb` (with
   `"openrgb": {"controller": "…", "zone": "…"}`).
 - Keys are named by key ids (`LShift`, `Caps`) or common names (`LeftShift`, `LeftCtrl`,

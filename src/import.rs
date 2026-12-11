@@ -25,7 +25,41 @@ use crate::store::{self, Profile, Store, WindowRule};
 const TOP_FIELDS: [&str; 3] = ["name", "match", "lighting"];
 const MATCH_FIELDS: [&str; 4] = ["window_class", "title_contains", "process", "steam_app_id"];
 const LIGHTING_FIELDS: [&str; 8] = ["mode", "base_color", "brightness", "speed", "direction", "reactive", "keys", "openrgb"];
-const REACTIVE_FIELDS: [&str; 4] = ["enabled", "effect", "color", "fade_ms"];
+const REACTIVE_FIELDS: [&str; 7] = ["enabled", "effect", "color", "fade_ms", "decay_ms", "cooldown_s", "cooldown_ms"];
+const KEY_REACTIVE_FIELDS: [&str; 4] = ["color", "style", "cooldown_s", "cooldown_ms"];
+
+fn style(v: &Json, what: &str, errs: &mut Vec<String>) -> Option<crate::reactive::Style> {
+    let t = text(v, what, errs)?;
+    let s = crate::reactive::Style::from_id(t);
+    if s.is_none() {
+        let all: Vec<&str> = crate::reactive::Style::ALL.iter().map(|s| s.id()).collect();
+        errs.push(format!("{}: \"{}\" isn't a reactive style. Use {}.", what, t, all.join(", ")));
+    }
+    s
+}
+
+/// "cooldown_s" (seconds, may have decimals) or "cooldown_ms", in range.
+fn cooldown(o: &Json, what: &str, errs: &mut Vec<String>) -> Option<u32> {
+    let (min, max) = (crate::reactive::COOLDOWN_MIN_MS, crate::reactive::COOLDOWN_MAX_MS);
+    let ms = match (o.get("cooldown_s"), o.get("cooldown_ms")) {
+        (Some(_), Some(_)) => {
+            errs.push(format!("{}: give cooldown_s or cooldown_ms, not both.", what));
+            return None;
+        }
+        (Some(Json::Num(n)), None) if n.is_finite() => (n * 1000.0).round() as i64,
+        (Some(v), None) => {
+            errs.push(format!("{}.cooldown_s: {} must be a number of seconds.", what, v.to_string()));
+            return None;
+        }
+        (None, Some(v)) => whole(v, &format!("{}.cooldown_ms", what), min as i64, max as i64, errs)?,
+        (None, None) => return None,
+    };
+    if ms < min as i64 || ms > max as i64 {
+        errs.push(format!("{}: the cooldown must be {} to {} seconds.", what, min as f32 / 1000.0, max / 1000));
+        return None;
+    }
+    Some(ms as u32)
+}
 const NAME_MAX: usize = 40;
 
 /// A checked profile, and things worth telling the user about it.
@@ -246,19 +280,34 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                         for (kname, v) in k.obj() {
                             let what = format!("lighting.keys.{}", kname);
                             // "#FF5A00", or {"base": "#FF5A00", "reactive": "#00E5FF" | null | "inherit"}
-                            let (base_c, react): (Option<[u8; 3]>, Option<Option<[u8; 3]>>) = match v {
+                            let (base_c, react): (Option<[u8; 3]>, Option<crate::reactive::KeyReactive>) = match v {
                                 Json::Obj(_) => {
                                     fields(v, &what, &["base", "reactive"], &mut errs);
                                     if v.get("base").is_none() && v.get("reactive").is_none() {
                                         errs.push(format!("{}: give \"base\" and/or \"reactive\".", what));
                                     }
                                     let b = v.get("base").and_then(|x| colour(x, &format!("{}.base", what), &mut errs));
-                                    let r = match v.get("reactive") {
+                                    let rw = format!("{}.reactive", what);
+                                    let mut r = match v.get("reactive") {
                                         None => None,
-                                        Some(Json::Null) => Some(None), // never triggers
+                                        Some(Json::Null) => Some(crate::reactive::KeyReactive { off: true, ..Default::default() }), // never triggers
                                         Some(Json::Str(t)) if t.trim().eq_ignore_ascii_case("inherit") => None,
-                                        Some(x) => colour(x, &format!("{}.reactive", what), &mut errs).map(Some),
+                                        Some(o @ Json::Obj(_)) => {
+                                            fields(o, &rw, &KEY_REACTIVE_FIELDS, &mut errs);
+                                            Some(crate::reactive::KeyReactive {
+                                                color: o.get("color").and_then(|x| colour(x, &format!("{}.color", rw), &mut errs)),
+                                                style: o.get("style").and_then(|x| style(x, &format!("{}.style", rw), &mut errs)),
+                                                cooldown_ms: cooldown(o, &rw, &mut errs),
+                                                ..Default::default()
+                                            }).filter(|k| !k.is_inherit())
+                                        }
+                                        Some(x) => colour(x, &rw, &mut errs).map(|c| crate::reactive::KeyReactive { color: Some(c), ..Default::default() }),
                                     };
+                                    if let Some(k) = r.as_mut() {
+                                        if k.cooldown_ms.is_some() && k.style.is_none() {
+                                            k.style = Some(crate::reactive::Style::Cooldown); // a cooldown time means a cooldown key
+                                        }
+                                    }
                                     (b, r)
                                 }
                                 _ => (colour(v, &what, &mut errs), None),
@@ -273,8 +322,9 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                                         if let Some(c) = base_c {
                                             keys.push((id, c, kname.clone()));
                                         }
-                                        if let Some(r) = react {
-                                            p.reactive_keys.push((id.to_string(), r));
+                                        if let Some(mut r) = react {
+                                            r.id = id.to_string();
+                                            p.reactive_keys.push(r);
                                         }
                                     }
                                 },
@@ -360,18 +410,16 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                                 false
                             }
                         };
-                        p.reactive.ripple = match r.get("effect") {
-                            None => d.ripple,
-                            Some(v) => match text(v, "lighting.reactive.effect", &mut errs).map(|s| s.to_lowercase()) {
-                                Some(e) if e == "ripple" => true,
-                                Some(e) if matches!(e.as_str(), "flash" | "key" | "single" | "fade") => false,
-                                Some(e) => {
-                                    errs.push(format!("lighting.reactive.effect: \"{}\" isn't an effect. Use \"flash\" (the pressed key) or \"ripple\" (it spreads to nearby keys).", e));
-                                    false
-                                }
-                                None => false,
-                            },
-                        };
+                        if let Some(v) = r.get("effect") {
+                            p.reactive.style = style(v, "lighting.reactive.effect", &mut errs).unwrap_or(d.style);
+                        }
+                        if let Some(v) = r.get("decay_ms") {
+                            p.reactive.decay_ms = whole(v, "lighting.reactive.decay_ms", crate::reactive::DECAY_MIN_MS as i64,
+                                                        crate::reactive::DECAY_MAX_MS as i64, &mut errs).unwrap_or(d.decay_ms as i64) as u32;
+                        }
+                        if let Some(ms) = cooldown(r, "lighting.reactive", &mut errs) {
+                            p.reactive.cooldown_ms = ms;
+                        }
                         if let Some(v) = r.get("color") {
                             p.reactive.color = colour(v, "lighting.reactive.color", &mut errs).unwrap_or(d.color);
                         }
@@ -467,7 +515,7 @@ mod tests {
         assert_eq!(col("LShift"), [0xff, 0x5a, 0x00]); // alias and lower-case hex
         assert_eq!(col("Q"), [0x14, 0x09, 0x05]); // backfilled
         assert_eq!(col("Fn"), [0x14, 0x09, 0x05]);
-        assert!(p.reactive.enabled && p.reactive.ripple);
+        assert!(p.reactive.enabled && p.reactive.style == crate::reactive::Style::Ripple);
         assert_eq!((p.reactive.color, p.reactive.fade_ms), ([0x39, 0xff, 0x14], 550));
         assert_eq!(p.windows, vec![WindowRule { class: "PrimeRecomp".into(), title_contains: "Metroid Prime".into() }]);
         assert!(i.notes.iter().any(|n| n.contains("59 keys")));
@@ -485,17 +533,48 @@ mod tests {
                      "LeftShift": {"reactive": null}, "A": {"base": "#00FF00", "reactive": "inherit"}, "D": "#0000ff"}}}"##).unwrap().profile;
         let col = |id: &str| p.per_key.iter().find(|(k, _)| k == id).unwrap().1;
         assert_eq!((col("W"), col("Tab"), col("LShift"), col("A")), ([255, 90, 0], [255, 90, 0], [16, 16, 16], [0, 255, 0]));
-        assert_eq!(p.reactive_keys, vec![("W".to_string(), Some([0, 0xe5, 0xff])), ("Tab".to_string(), None), ("LShift".to_string(), None)]);
+        use crate::reactive::{KeyReactive, Style, Trigger};
+        assert_eq!(p.reactive_keys, vec![KeyReactive::colour("W", [0, 0xe5, 0xff]), KeyReactive::off("Tab"), KeyReactive::off("LShift")]);
         // the engine: excluded keys don't trigger, overrides use their own colour
         let led = |id: &str| crate::protocol::key_by_id(id).unwrap().led;
         assert_eq!(crate::reactive::trigger_for(&p, led("Tab")), None);
-        assert_eq!(crate::reactive::trigger_for(&p, led("W")), Some(Some([0, 0xe5, 0xff])));
-        assert_eq!(crate::reactive::trigger_for(&p, led("A")), Some(None)); // the profile's colour
+        let flash = |c| Some(Trigger { style: Style::Flash, colour: c, cooldown_ms: crate::reactive::COOLDOWN_DEFAULT_MS });
+        assert_eq!(crate::reactive::trigger_for(&p, led("W")), flash(Some([0, 0xe5, 0xff])));
+        assert_eq!(crate::reactive::trigger_for(&p, led("A")), flash(None)); // the profile's colour
         // and they survive saving
         assert_eq!(Profile::from_json(&p.to_json()).unwrap().reactive_keys, p.reactive_keys);
         let e = parse(r##"{"name": "x", "lighting": {"mode": "per_key", "base_color": "#000",
             "keys": {"W": {}, "E": {"base": "#zz0000"}, "R": {"glow": "#fff"}}}}"##).unwrap_err();
         for needle in ["lighting.keys.W: give", "lighting.keys.E.base", "unknown field \"glow\""] {
+            assert!(e.contains(needle), "{} in {}", needle, e);
+        }
+    }
+
+    #[test]
+    fn keys_can_have_their_own_styles_and_cooldowns() {
+        use crate::reactive::{KeyReactive, Style};
+        let p = parse(r##"{"name": "x", "lighting": {"mode": "per_key", "base_color": "#101010",
+            "reactive": {"effect": "heatmap", "decay_ms": 2500, "cooldown_s": 3, "color": "#FFFFFF"},
+            "keys": {"Q": {"reactive": {"style": "cooldown", "cooldown_s": 8.5, "color": "#FF0000"}},
+                     "E": {"reactive": {"cooldown_s": 12}},
+                     "CapsLock": {"base": "#202020", "reactive": {"style": "latch", "color": "#FFB000"}},
+                     "G": {"reactive": {"style": "crosshair"}}, "Tab": {"reactive": null}}}}"##).unwrap().profile;
+        assert_eq!((p.reactive.style, p.reactive.decay_ms, p.reactive.cooldown_ms), (Style::Heatmap, 2500, 3000));
+        assert_eq!(p.reactive_keys, vec![
+            KeyReactive { id: "Q".into(), color: Some([255, 0, 0]), style: Some(Style::Cooldown), cooldown_ms: Some(8500), off: false },
+            KeyReactive { id: "E".into(), style: Some(Style::Cooldown), cooldown_ms: Some(12_000), ..Default::default() }, // a time means cooldown
+            KeyReactive { id: "Caps".into(), color: Some([255, 176, 0]), style: Some(Style::Latch), ..Default::default() },
+            KeyReactive { id: "G".into(), style: Some(Style::Crosshair), ..Default::default() },
+            KeyReactive::off("Tab"),
+        ]);
+        let led = |id: &str| crate::protocol::key_by_id(id).unwrap().led;
+        assert_eq!(crate::reactive::trigger_for(&p, led("Q")).unwrap().cooldown_ms, 8500);
+        assert_eq!(crate::reactive::trigger_for(&p, led("A")).unwrap().style, Style::Heatmap);
+        assert!(crate::reactive::trigger_for(&p, led("Tab")).is_none());
+        assert_eq!(Profile::from_json(&p.to_json()).unwrap().reactive_keys, p.reactive_keys);
+        let e = parse(r##"{"name": "x", "lighting": {"mode": "off", "reactive": {"effect": "wobble", "cooldown_s": 0.1},
+            "keys": {"Q": {"reactive": {"style": "nope", "cooldown_s": 1, "cooldown_ms": 1000, "speed": 2}}}}}"##).unwrap_err();
+        for needle in ["\"wobble\" isn't a reactive style", "cooldown must be 0.5 to 600 seconds", "\"nope\"", "not both", "unknown field \"speed\""] {
             assert!(e.contains(needle), "{} in {}", needle, e);
         }
     }
@@ -519,11 +598,11 @@ mod tests {
           "name": "",
           "match": { "titel_contains": "x" },
           "lighting": { "mode": "rainbowz", "base_color": "#12345",
-                        "reactive": { "fade_ms": 99999, "effect": "sparkle" },
+                        "reactive": { "fade_ms": 99999, "effect": "glitter" },
                         "keys": { "F1": "#fff", "W": "red", "LeftShift": "#000", "LShift": "#111" } }
         }"##).unwrap_err();
         for needle in ["name is empty", "unknown field \"titel_contains\"", "\"rainbowz\" isn't a mode", "lighting.base_color",
-                       "fade_ms", "\"sparkle\"", "\"F1\"", "lighting.keys.W", "same key (LShift)"] {
+                       "fade_ms", "\"glitter\"", "\"F1\"", "lighting.keys.W", "same key (LShift)"] {
             assert!(e.contains(needle), "missing {:?} in:\n{}", needle, e);
         }
     }

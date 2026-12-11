@@ -61,8 +61,24 @@ enum Layer {
 #[derive(Clone, Copy, PartialEq)]
 enum ReactiveTool {
     Colour,
+    /// The style picked next to it (and its cooldown).
+    Style,
     Inherit,
     NoTrigger,
+}
+
+/// Short label for a style on a key cap.
+fn style_tag(s: kludgekit::reactive::Style, cooldown_ms: u32) -> String {
+    use kludgekit::reactive::Style;
+    match s {
+        Style::Flash => "flash".into(),
+        Style::Ripple => "ripple".into(),
+        Style::Crosshair => "cross".into(),
+        Style::Heatmap => "heat".into(),
+        Style::Sparkle => "sparkle".into(),
+        Style::Latch => "latch".into(),
+        Style::Cooldown => format!("{}s", (cooldown_ms as f32 / 1000.0 * 10.0).round() / 10.0),
+    }
 }
 
 enum Dialog {
@@ -93,6 +109,9 @@ struct App {
     map_clear_others: bool,
     layer: Layer,
     reactive_tool: ReactiveTool,
+    /// The Style tool's style and cooldown (seconds).
+    key_style: kludgekit::reactive::Style,
+    key_cooldown_s: f32,
     /// OpenRGB devices from the last "Find devices" (filled in by a thread).
     openrgb_found: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<kludgekit::openrgb::Controller>, String>>>>,
     openrgb_looking: bool,
@@ -186,6 +205,8 @@ impl App {
             map_text: String::new(),
             layer: Layer::Base,
             reactive_tool: ReactiveTool::Colour,
+            key_style: kludgekit::reactive::Style::Latch,
+            key_cooldown_s: 5.0,
             openrgb_found: Default::default(),
             openrgb_looking: false,
             detected: Vec::new(),
@@ -946,7 +967,7 @@ impl App {
         ui.label(RichText::new("Reactive keys").strong());
         ui.add_space(4.0);
         ui.add_enabled_ui(supported, |ui| {
-            ui.checkbox(&mut r.enabled, "Flash keys when I press them")
+            ui.checkbox(&mut r.enabled, "Light keys up when I press them")
                 .on_disabled_hover_text("Works with Static, Per-key colours and Off");
             ui.add_enabled_ui(r.enabled, |ui| {
                 ui.horizontal(|ui| {
@@ -963,7 +984,39 @@ impl App {
                     ui.add(egui::Slider::new(&mut r.fade_ms, kludgekit::reactive::FADE_MIN_MS..=kludgekit::reactive::FADE_MAX_MS)
                         .suffix(" ms").logarithmic(true));
                 });
-                ui.checkbox(&mut r.ripple, "Ripple: a ring of light spreads to the neighbouring keys");
+                use kludgekit::reactive::Style;
+                ui.horizontal(|ui| {
+                    ui.label("Style");
+                    egui::ComboBox::new("reactive-style", "").width(170.0).selected_text(r.style.label()).show_ui(ui, |ui| {
+                        for st in Style::ALL {
+                            ui.selectable_value(&mut r.style, st, st.label());
+                        }
+                    });
+                    ui.label(RichText::new(match r.style {
+                        Style::Flash => "the key lights up and fades back",
+                        Style::Ripple => "a ring of light spreads to the neighbouring keys",
+                        Style::Crosshair => "a fading cross along the key's row and column",
+                        Style::Heatmap => "repeated presses heat the key up; it cools down over the decay time",
+                        Style::Sparkle => "the key and one or two random neighbours light up with a short trail",
+                        Style::Latch => "each press turns a lasting highlight on or off",
+                        Style::Cooldown => "a press starts a countdown: dim red until ready, then it flashes",
+                    }).small().color(Color32::GRAY));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Heat decay");
+                    ui.add(egui::Slider::new(&mut r.decay_ms, kludgekit::reactive::DECAY_MIN_MS..=kludgekit::reactive::DECAY_MAX_MS)
+                        .suffix(" ms").logarithmic(true)).on_hover_text("Heatmap: how long a fully hot key takes to cool down");
+                    ui.add_space(12.0);
+                    ui.label("Cooldown");
+                    let mut secs = r.cooldown_ms as f32 / 1000.0;
+                    if ui.add(egui::DragValue::new(&mut secs).range(0.5..=600.0).speed(0.1).suffix(" s"))
+                        .on_hover_text("Cooldown keys without their own time").changed()
+                    {
+                        r.cooldown_ms = (secs * 1000.0).round() as u32;
+                    }
+                });
+                ui.label(RichText::new("Give single keys their own colour or style (a latch on Caps Lock, a cooldown on an ability key) \
+                                        on Per-key colours \u{2192} Editing layer \u{2192} Reactive colour.").small().color(Color32::GRAY));
             });
         });
         let note = if !supported {
@@ -1010,7 +1063,8 @@ impl App {
             match sub {
                 Some(sub) => {
                     painter.text(r.center() - vec2(0.0, size * 0.55), Align2::CENTER_CENTER, k.label, FontId::proportional(size), fg);
-                    painter.text(r.center() + vec2(0.0, size * 0.6), Align2::CENTER_CENTER, sub, FontId::proportional(size * 0.8), WARN);
+                    let sub_fg = if lum > 150.0 { Color32::from_rgb(70, 40, 0) } else { WARN }; // readable on light keys
+                    painter.text(r.center() + vec2(0.0, size * 0.6), Align2::CENTER_CENTER, sub, FontId::proportional(size * 0.8), sub_fg);
                 }
                 None => {
                     painter.text(r.center(), Align2::CENTER_CENTER, k.label, FontId::proportional(size), fg);
@@ -1074,12 +1128,27 @@ impl App {
             }
         });
         if self.layer == Layer::Reactive {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Click sets");
-                ui.radio_value(&mut self.reactive_tool, ReactiveTool::Colour, "its own flash colour (the paint colour)");
+                ui.radio_value(&mut self.reactive_tool, ReactiveTool::Colour, "its own colour (the paint colour)");
+                ui.radio_value(&mut self.reactive_tool, ReactiveTool::Style, "its own style:");
+                egui::ComboBox::new("key-style", "").width(150.0).selected_text(self.key_style.label()).show_ui(ui, |ui| {
+                    for st in kludgekit::reactive::Style::ALL {
+                        if ui.selectable_value(&mut self.key_style, st, st.label()).clicked() {
+                            self.reactive_tool = ReactiveTool::Style;
+                        }
+                    }
+                });
+                if self.key_style == kludgekit::reactive::Style::Cooldown {
+                    ui.add(egui::DragValue::new(&mut self.key_cooldown_s).range(0.5..=600.0).speed(0.1).suffix(" s"))
+                        .on_hover_text("How long the countdown lasts");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(62.0);
                 ui.radio_value(&mut self.reactive_tool, ReactiveTool::Inherit, "profile default");
                 ui.radio_value(&mut self.reactive_tool, ReactiveTool::NoTrigger, "disabled / no trigger")
-                    .on_hover_text("The key doesn't flash or start a ripple, e.g. Shift or Tab");
+                    .on_hover_text("The key never triggers any reactive style, e.g. Shift or Tab");
             });
             let r = &self.store.profiles[sel].reactive;
             let note = if !r.enabled {
@@ -1097,15 +1166,24 @@ impl App {
         let notes = self.store.profiles[sel].notes.clone();
         let reactive_keys = self.store.profiles[sel].reactive_keys.clone();
         let default_flash = self.store.profiles[sel].reactive.color;
+        let default_cooldown = self.store.profiles[sel].reactive.cooldown_ms;
         let layer = self.layer;
         let hit = Self::keyboard(ui, |k| {
             let note = notes.iter().find(|(id, _)| id == k.id).map(|(_, t)| t.clone());
             if layer == Layer::Reactive {
-                return match reactive_keys.iter().find(|(id, _)| id == k.id) {
-                    Some((_, Some(c))) => (Color32::from_rgb(c[0], c[1], c[2]), Some("own".into()), false, note),
-                    Some((_, None)) => (Color32::from_gray(28), Some("\u{2298} off".into()), false, note),
-                    // the profile's flash colour, dimmed so own colours stand out
-                    None => (Color32::from_rgb(default_flash[0], default_flash[1], default_flash[2]).gamma_multiply(0.35), None, false, note),
+                let dim = Color32::from_rgb(default_flash[0], default_flash[1], default_flash[2]).gamma_multiply(0.35);
+                return match reactive_keys.iter().find(|r| r.id == k.id) {
+                    Some(r) if r.off => (Color32::from_gray(28), Some("\u{2298} off".into()), false, note),
+                    Some(r) => {
+                        let bg = r.color.map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(dim);
+                        let tag = match r.style {
+                            Some(st) => style_tag(st, r.cooldown_ms.unwrap_or(default_cooldown)),
+                            None => "own".into(),
+                        };
+                        (bg, Some(tag), false, note)
+                    }
+                    // the profile's colour, dimmed so keys with their own settings stand out
+                    None => (dim, None, false, note),
                 };
             }
             let c = colours.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
@@ -1113,12 +1191,24 @@ impl App {
         });
         if let Some((k, right)) = hit {
             if layer == Layer::Reactive {
+                use kludgekit::reactive::{KeyReactive, Style};
                 let rk = &mut self.store.profiles[sel].reactive_keys;
-                rk.retain(|(id, _)| id != k.id);
+                // colour and style tools change only their part and keep the other
+                let mut cur = rk.iter().find(|r| r.id == k.id).cloned().filter(|r| !r.off)
+                    .unwrap_or(KeyReactive { id: k.id.to_string(), ..Default::default() });
+                rk.retain(|r| r.id != k.id);
                 match (right, self.reactive_tool) {
                     (true, _) | (false, ReactiveTool::Inherit) => {}
-                    (false, ReactiveTool::Colour) => rk.push((k.id.to_string(), Some(self.paint))),
-                    (false, ReactiveTool::NoTrigger) => rk.push((k.id.to_string(), None)),
+                    (false, ReactiveTool::NoTrigger) => rk.push(KeyReactive::off(k.id)),
+                    (false, ReactiveTool::Colour) => {
+                        cur.color = Some(self.paint);
+                        rk.push(cur);
+                    }
+                    (false, ReactiveTool::Style) => {
+                        cur.style = Some(self.key_style);
+                        cur.cooldown_ms = (self.key_style == Style::Cooldown).then(|| (self.key_cooldown_s * 1000.0).round() as u32);
+                        rk.push(cur);
+                    }
                 }
             } else {
                 let pk = &mut self.store.profiles[sel].per_key;
@@ -1137,7 +1227,7 @@ impl App {
                     self.store.profiles[sel].reactive_keys.clear();
                     self.save();
                 }
-                ui.label(RichText::new(format!("Dim keys flash the profile's colour; \u{201c}own\u{201d} keys their own; \u{2298} keys don't react. {} set individually.", n))
+                ui.label(RichText::new(format!("Dim keys use the profile's colour and style; labelled keys have their own; \u{2298} keys never react. {} set individually.", n))
                     .small().color(Color32::GRAY));
             });
             return; // the rest of the tab edits base colours

@@ -23,19 +23,126 @@ pub const FRAME_GAP: Duration = Duration::from_millis(33);
 const RIPPLE_REACH: f32 = 170.0;
 const RIPPLE_WIDTH: f32 = 45.0;
 
+/// What a key press does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Style {
+    /// The key lights up and fades back.
+    #[default]
+    Flash,
+    /// A ring of light spreads out to the neighbouring keys.
+    Ripple,
+    /// A fading cross of light along the key's row and column.
+    Crosshair,
+    /// Each press heats the key up (brighter, then shifting towards red); it cools down over
+    /// the decay time. Mashing a key keeps it hot.
+    Heatmap,
+    /// The key and one or two random neighbours light up with a short trail.
+    Sparkle,
+    /// Each press switches a lasting highlight on or off (Caps Lock, crouch, aim toggles).
+    Latch,
+    /// A press starts a countdown: the key pulses dim red until it's ready, then flashes.
+    Cooldown,
+}
+
+impl Style {
+    pub const ALL: [Style; 7] = [Style::Flash, Style::Ripple, Style::Crosshair, Style::Heatmap, Style::Sparkle, Style::Latch, Style::Cooldown];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Style::Flash => "flash",
+            Style::Ripple => "ripple",
+            Style::Crosshair => "crosshair",
+            Style::Heatmap => "heatmap",
+            Style::Sparkle => "sparkle",
+            Style::Latch => "latch",
+            Style::Cooldown => "cooldown",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Flash => "Flash",
+            Style::Ripple => "Ripple",
+            Style::Crosshair => "Crosshair beam",
+            Style::Heatmap => "Heatmap / combo",
+            Style::Sparkle => "Neighbour sparkle",
+            Style::Latch => "Latch toggle",
+            Style::Cooldown => "Cooldown timer",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Style> {
+        Some(match s.trim().to_lowercase().replace(['_', '-', ' '], "").as_str() {
+            "flash" | "key" | "single" | "fade" => Style::Flash,
+            "ripple" => Style::Ripple,
+            "crosshair" | "cross" | "beam" | "crosshairbeam" => Style::Crosshair,
+            "heatmap" | "heat" | "combo" | "combodecay" => Style::Heatmap,
+            "sparkle" | "neighboursparkle" | "neighborsparkle" => Style::Sparkle,
+            "latch" | "toggle" | "latchtoggle" => Style::Latch,
+            "cooldown" | "timer" | "cooldowntimer" => Style::Cooldown,
+            _ => return None,
+        })
+    }
+}
+
+pub const DECAY_DEFAULT_MS: u32 = 1500;
+pub const DECAY_MIN_MS: u32 = 200;
+pub const DECAY_MAX_MS: u32 = 10_000;
+pub const COOLDOWN_DEFAULT_MS: u32 = 5000;
+pub const COOLDOWN_MIN_MS: u32 = 500;
+pub const COOLDOWN_MAX_MS: u32 = 600_000;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
     pub color: [u8; 3],
     pub fade_ms: u32,
-    /// A ring of light spreads from each pressed key to its neighbours.
-    pub ripple: bool,
+    /// What presses do (keys can override it).
+    pub style: Style,
+    /// Heatmap: how long a fully hot key takes to cool down.
+    pub decay_ms: u32,
+    /// Cooldown: the countdown for keys that don't set their own.
+    pub cooldown_ms: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, color: [255, 255, 255], fade_ms: FADE_DEFAULT_MS, ripple: false }
+        Settings { enabled: false, color: [255, 255, 255], fade_ms: FADE_DEFAULT_MS, style: Style::Flash,
+                   decay_ms: DECAY_DEFAULT_MS, cooldown_ms: COOLDOWN_DEFAULT_MS }
     }
+}
+
+/// One key's own reactive settings. Anything left None uses the profile's.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct KeyReactive {
+    pub id: String,
+    /// The key never triggers anything (no style at all).
+    pub off: bool,
+    pub color: Option<[u8; 3]>,
+    pub style: Option<Style>,
+    pub cooldown_ms: Option<u32>,
+}
+
+impl KeyReactive {
+    pub fn off(id: &str) -> KeyReactive {
+        KeyReactive { id: id.into(), off: true, ..Default::default() }
+    }
+    pub fn colour(id: &str, c: [u8; 3]) -> KeyReactive {
+        KeyReactive { id: id.into(), color: Some(c), ..Default::default() }
+    }
+    /// Says nothing the profile doesn't already: can be dropped.
+    pub fn is_inherit(&self) -> bool {
+        !self.off && self.color.is_none() && self.style.is_none() && self.cooldown_ms.is_none()
+    }
+}
+
+/// What one press does, after the key's own settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trigger {
+    pub style: Style,
+    /// None = the profile's colour.
+    pub colour: Option<[u8; 3]>,
+    pub cooldown_ms: u32,
 }
 
 /// Middle of each key, by LED, in layout units.
@@ -129,7 +236,27 @@ pub fn held_usages(report: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Glow per LED: 1.0 while the key is held, fading to 0 after it's released.
+/// Keys within this distance (layout units: 1.2 keys) count as neighbours for sparkles.
+const NEIGHBOUR: f32 = 1.2 * 42.0;
+/// A beam reaches this far (layout units) and covers keys this close to its row or column.
+const BEAM_REACH: f32 = 320.0;
+const BEAM_HALF_ROW: f32 = 21.0;
+const BEAM_HALF_COL: f32 = 26.0;
+/// Heatmap: what one press adds (three presses make a key fully hot), and the hot colour.
+const HEAT_STEP: f32 = 0.34;
+const HOT: [u8; 3] = [255, 45, 0];
+/// Cooldown: the pulse while counting down and how long the "ready" blinks last.
+const COOLING: [u8; 3] = [200, 0, 0];
+const READY_SECS: f32 = 0.9;
+
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+}
+
+/// Everything presses have lit: flashes (1.0 while held, then fading), ripples, beams, sparkles,
+/// heat, latches and cooldowns.
 #[derive(Default)]
 pub struct Glow {
     /// Per LED: how lit (1 = full flash) and its own flash colour (None = the profile's).
@@ -137,6 +264,17 @@ pub struct Glow {
     held: Vec<u8>,
     /// Rings spreading from pressed keys: (centre x, centre y, age 0..1, colour).
     ripples: Vec<(f32, f32, f32, Option<[u8; 3]>)>,
+    /// Crosses from pressed keys: (x, y, age 0..1, colour).
+    beams: Vec<(f32, f32, f32, Option<[u8; 3]>)>,
+    /// Sparkles waiting to appear: (LED, seconds until it lights, colour).
+    pending: Vec<(u8, f32, Option<[u8; 3]>)>,
+    /// Heat per LED (0..1) and its colour.
+    heat: HashMap<u8, (f32, Option<[u8; 3]>)>,
+    /// Latched keys and their colour.
+    latches: HashMap<u8, Option<[u8; 3]>>,
+    /// Cooldowns: (seconds since the press, length in seconds, colour).
+    cooldowns: HashMap<u8, (f32, f32, Option<[u8; 3]>)>,
+    rng: u32,
 }
 
 impl Glow {
@@ -155,7 +293,6 @@ impl Glow {
         self.held.retain(|l| *l != led);
     }
 
-    /// Start a ring spreading from a point (a pressed key's centre).
     pub fn ripple_from(&mut self, x: f32, y: f32) {
         self.ripple_colour(x, y, None);
     }
@@ -167,14 +304,71 @@ impl Glow {
         }
     }
 
-    /// Let everything go (keyboard unplugged, profile switched).
+    pub fn beam(&mut self, x: f32, y: f32, colour: Option<[u8; 3]>) {
+        self.beams.push((x, y, 0.0, colour));
+        if self.beams.len() > 16 {
+            self.beams.remove(0);
+        }
+    }
+
+    pub fn heat_up(&mut self, led: u8, colour: Option<[u8; 3]>) {
+        let h = self.heat.entry(led).or_insert((0.0, colour));
+        h.0 = (h.0 + HEAT_STEP).min(1.0);
+        h.1 = colour;
+    }
+
+    /// Light a key and 1–2 random neighbours (within 1.2 keys), the neighbours a moment later.
+    pub fn sparkle(&mut self, led: u8, colour: Option<[u8; 3]>, centres: &HashMap<u8, (f32, f32)>) {
+        self.press_colour(led, colour);
+        let Some((x, y)) = centres.get(&led).copied() else { return };
+        let mut near: Vec<u8> = centres.iter()
+            .filter(|(l, (cx, cy))| **l != led && ((cx - x).powi(2) + (cy - y).powi(2)).sqrt() <= NEIGHBOUR)
+            .map(|(l, _)| *l).collect();
+        near.sort_unstable(); // HashMap order varies: sort so the random picks are reproducible
+        let n = 1 + (self.random() % 2) as usize;
+        for i in 0..n.min(near.len()) {
+            let pick = near.remove((self.random() as usize) % near.len());
+            self.pending.push((pick, 0.05 * (i + 1) as f32, colour));
+        }
+    }
+
+    pub fn toggle_latch(&mut self, led: u8, colour: Option<[u8; 3]>) {
+        if self.latches.remove(&led).is_none() {
+            self.latches.insert(led, colour);
+        }
+    }
+
+    /// Start a key's countdown, unless it's already counting (like a game ability, presses during
+    /// the cooldown do nothing).
+    pub fn start_cooldown(&mut self, led: u8, ms: u32, colour: Option<[u8; 3]>) {
+        let counting = self.cooldowns.get(&led).map(|(t, len, _)| t < len).unwrap_or(false);
+        if !counting {
+            self.cooldowns.insert(led, (0.0, ms as f32 / 1000.0, colour));
+        }
+    }
+
+    fn random(&mut self) -> u32 {
+        if self.rng == 0 {
+            self.rng = 0x9e37_79b9;
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng
+    }
+
     pub fn release_all(&mut self) {
         self.held.clear();
     }
 
-    /// Advance time. Returns whether anything is still lit.
+    /// Advance by `dt`; true while anything is still lit.
     pub fn step(&mut self, dt: Duration, fade: Duration) -> bool {
-        let drop = if fade.is_zero() { 1.0 } else { dt.as_secs_f32() / fade.as_secs_f32() };
+        self.step_with(dt, fade, Duration::from_millis(DECAY_DEFAULT_MS as u64))
+    }
+
+    pub fn step_with(&mut self, dt: Duration, fade: Duration, decay: Duration) -> bool {
+        let secs = dt.as_secs_f32();
+        let drop = if fade.is_zero() { 1.0 } else { secs / fade.as_secs_f32() };
         let held = self.held.clone();
         self.level.retain(|led, v| {
             if !held.contains(led) {
@@ -182,21 +376,52 @@ impl Glow {
             }
             v.0 > 0.0
         });
-        // Rings take twice the fade time to spread out (at least 400 ms, so they're visible).
         let ring_time = (fade.as_secs_f32() * 2.0).max(0.4);
-        let grow = dt.as_secs_f32() / ring_time;
+        let grow = secs / ring_time;
         self.ripples.retain_mut(|r| {
             r.2 += grow;
             r.2 < 1.0
         });
+        self.beams.retain_mut(|b| {
+            b.2 += secs / ring_time.max(0.3);
+            b.2 < 1.0
+        });
+        let mut appear = Vec::new();
+        self.pending.retain_mut(|p| {
+            p.1 -= secs;
+            if p.1 <= 0.0 {
+                appear.push((p.0, p.2));
+                false
+            } else {
+                true
+            }
+        });
+        for (led, c) in appear {
+            let e = self.level.entry(led).or_insert((0.0, c));
+            if e.0 < 0.75 {
+                *e = (0.75, c);
+            }
+        }
+        let cool = if decay.is_zero() { 1.0 } else { secs / decay.as_secs_f32() };
+        self.heat.retain(|_, h| {
+            h.0 -= cool;
+            h.0 > 0.0
+        });
+        self.cooldowns.retain(|_, c| {
+            c.0 += secs;
+            c.0 < c.1 + READY_SECS
+        });
         self.active()
     }
 
+    /// Anything lit, moving, latched or counting down.
     pub fn active(&self) -> bool {
-        !self.level.is_empty() || !self.ripples.is_empty()
+        !self.level.is_empty() || !self.ripples.is_empty() || !self.beams.is_empty() || !self.pending.is_empty()
+            || !self.heat.is_empty() || !self.latches.is_empty() || !self.cooldowns.is_empty()
     }
 
-    /// How lit a key is: its own glow, or a passing ring, whichever is brighter.
+    /// How lit an LED is by flashes, ripples and beams, and by which colour (None = the
+    /// profile's): the brightest source wins.
     fn lit(&self, led: u8, centres: &HashMap<u8, (f32, f32)>) -> (f32, Option<[u8; 3]>) {
         let (mut t, mut colour) = self.level.get(&led).copied().unwrap_or((0.0, None));
         if let Some((x, y)) = centres.get(&led) {
@@ -209,21 +434,54 @@ impl Glow {
                     colour = *c; // the brightest source gives the colour
                 }
             }
+            for (bx, by, age, c) in &self.beams {
+                let (dx, dy) = ((x - bx).abs(), (y - by).abs());
+                let along = if dy <= BEAM_HALF_ROW { dx } else if dx <= BEAM_HALF_COL { dy } else { continue };
+                let v = (1.0 - along / BEAM_REACH).max(0.0) * (1.0 - age) * 0.9;
+                if v > t {
+                    t = v;
+                    colour = *c;
+                }
+            }
         }
         (t.clamp(0.0, 1.0), colour)
     }
 
-    /// The frame to show: each LED's base colour blended toward the flash colour by its glow.
     pub fn frame(&self, base: &[(u8, [u8; 3])], flash: [u8; 3]) -> Vec<(u8, [u8; 3])> {
         self.frame_with(base, flash, &HashMap::new())
     }
 
+    /// The colours with everything lit applied over `base`; `flash` is the profile's colour.
     pub fn frame_with(&self, base: &[(u8, [u8; 3])], flash: [u8; 3], centres: &HashMap<u8, (f32, f32)>) -> Vec<(u8, [u8; 3])> {
         base.iter().map(|(led, c)| {
+            let mut out = *c;
+            if let Some((t, len, own)) = self.cooldowns.get(led) {
+                let ready = own.unwrap_or(flash);
+                out = if t < len {
+                    // counting down: a dim red pulse that quickens towards the end
+                    let progress = t / len;
+                    let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * t * (0.8 + 2.2 * progress)).sin();
+                    mix(mix(*c, [0, 0, 0], 0.7), COOLING, 0.35 + 0.35 * pulse)
+                } else if (((t - len) / 0.15) as u32) % 2 == 0 {
+                    ready // ready: blink bright
+                } else {
+                    *c
+                };
+            }
+            if let Some(own) = self.latches.get(led) {
+                out = own.unwrap_or(flash);
+            }
             let (t, own) = self.lit(*led, centres);
-            let flash = own.unwrap_or(flash);
-            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-            (*led, [mix(c[0], flash[0]), mix(c[1], flash[1]), mix(c[2], flash[2])])
+            let mut lit = mix(out, own.unwrap_or(flash), t);
+            if let Some((h, own)) = self.heat.get(led) {
+                let f = own.unwrap_or(flash);
+                let hot = if *h < 0.5 { f } else { mix(f, HOT, (h - 0.5) * 2.0) };
+                let hv = (h * 1.6).min(1.0);
+                if hv > t {
+                    lit = mix(out, hot, hv);
+                }
+            }
+            (*led, lit)
         }).collect()
     }
 }
@@ -248,16 +506,32 @@ impl Default for Streamer {
 }
 
 impl Streamer {
-    /// A key went down; with `ripple`, a ring also spreads from it.
-    /// A key went down. `colour` is its own flash colour (None = the profile's).
-    pub fn press(&mut self, led: u8, ripple: bool, colour: Option<[u8; 3]>) {
-        self.glow.press_colour(led, colour);
-        if ripple {
-            if let Some((x, y)) = self.centres.get(&led) {
-                self.glow.ripple_colour(*x, *y, colour);
+    /// A key went down: do what its trigger says.
+    pub fn press(&mut self, led: u8, t: Trigger) {
+        let c = t.colour;
+        match t.style {
+            Style::Flash => self.glow.press_colour(led, c),
+            Style::Ripple | Style::Crosshair => {
+                self.glow.press_colour(led, c);
+                if let Some((x, y)) = self.centres.get(&led).copied() {
+                    if t.style == Style::Ripple {
+                        self.glow.ripple_colour(x, y, c);
+                    } else {
+                        self.glow.beam(x, y, c);
+                    }
+                }
             }
+            Style::Heatmap => self.glow.heat_up(led, c),
+            Style::Sparkle => {
+                let centres = std::mem::take(&mut self.centres);
+                self.glow.sparkle(led, c, &centres);
+                self.centres = centres;
+            }
+            Style::Latch => self.glow.toggle_latch(led, c),
+            Style::Cooldown => self.glow.start_cooldown(led, t.cooldown_ms, c),
         }
     }
+
     pub fn release(&mut self, led: u8) {
         self.glow.release(led);
     }
@@ -266,6 +540,12 @@ impl Streamer {
     pub fn reset(&mut self) {
         self.glow = Glow::default();
         self.shown = None;
+    }
+
+    /// Drop every flash, latch, cooldown and heat at once; the next tick puts the plain colours
+    /// back (used on a profile switch).
+    pub fn clear(&mut self) {
+        self.glow = Glow::default();
     }
 
     pub fn showing_frame(&self) -> bool {
@@ -279,7 +559,7 @@ impl Streamer {
                 -> Option<Vec<(u8, [u8; 3])>> {
         let dt = self.last_tick.map(|t| now.saturating_duration_since(t)).unwrap_or_default();
         self.last_tick = Some(now);
-        self.glow.step(dt, Duration::from_millis(s.fade_ms as u64));
+        self.glow.step_with(dt, Duration::from_millis(s.fade_ms as u64), Duration::from_millis(s.decay_ms as u64));
         let Some(base) = base else {
             // An animated effect: frames would hide it. Nothing to send (the profile's own
             // lighting write takes over the keys).
@@ -302,15 +582,19 @@ impl Streamer {
     }
 }
 
-/// What a key does when pressed, from the profile's per-key reactive settings: None = it doesn't
-/// trigger; Some(colour) = flash that colour (None inside = the profile's colour).
-pub fn trigger_for(p: &Profile, led: u8) -> Option<Option<[u8; 3]>> {
+/// What a key does when pressed: None if it's set to not trigger; otherwise its own style,
+/// colour and cooldown where it has them, the profile's where it doesn't.
+pub fn trigger_for(p: &Profile, led: u8) -> Option<Trigger> {
     let id = crate::protocol::layout().iter().find(|k| k.led == led).map(|k| k.id);
-    match id.and_then(|id| p.reactive_keys.iter().find(|(k, _)| k == id)) {
-        Some((_, None)) => None,
-        Some((_, Some(c))) => Some(Some(*c)),
-        None => Some(None),
+    let own = id.and_then(|id| p.reactive_keys.iter().find(|k| k.id == id));
+    if own.map(|k| k.off).unwrap_or(false) {
+        return None;
     }
+    Some(Trigger {
+        style: own.and_then(|k| k.style).unwrap_or(p.reactive.style),
+        colour: own.and_then(|k| k.color),
+        cooldown_ms: own.and_then(|k| k.cooldown_ms).unwrap_or(p.reactive.cooldown_ms),
+    })
 }
 
 /// Tracks one interface's held usages and reports (pressed, released) usages per report.
@@ -336,6 +620,172 @@ mod tests {
 
     fn led(id: &str) -> u8 {
         key_by_id(id).unwrap().led
+    }
+
+    fn flash() -> Trigger {
+        Trigger { style: Style::Flash, colour: None, cooldown_ms: COOLDOWN_DEFAULT_MS }
+    }
+
+    fn black() -> Vec<(u8, [u8; 3])> {
+        crate::protocol::layout().iter().map(|k| (k.led, [0, 0, 0])).collect()
+    }
+
+    fn colour_of(f: &[(u8, [u8; 3])], id: &str) -> [u8; 3] {
+        f.iter().find(|(l, _)| *l == led(id)).unwrap().1
+    }
+
+    /// Run a streamer for `ms` in 10 ms steps; returns the last frame sent, if any.
+    fn run(st: &mut Streamer, t0: std::time::Instant, from: u64, ms: u64, s: &Settings) -> Option<Vec<(u8, [u8; 3])>> {
+        let mut last = None;
+        let mut t = from;
+        while t < from + ms {
+            if let Some(f) = st.tick(t0 + Duration::from_millis(t), Some(&black()), s, false) {
+                last = Some(f);
+            }
+            t += 10;
+        }
+        last
+    }
+
+    fn on() -> Settings {
+        Settings { enabled: true, ..Settings::default() }
+    }
+
+    #[test]
+    fn styles_read_their_names_and_aliases() {
+        for st in Style::ALL {
+            assert_eq!(Style::from_id(st.id()), Some(st));
+        }
+        assert_eq!(Style::from_id("Neighbor Sparkle"), Some(Style::Sparkle));
+        assert_eq!(Style::from_id("combo_decay"), Some(Style::Heatmap));
+        assert_eq!(Style::from_id("toggle"), Some(Style::Latch));
+        assert_eq!(Style::from_id("glow"), None);
+    }
+
+    #[test]
+    fn crosshair_lights_the_row_and_column_and_fades() {
+        let t0 = std::time::Instant::now();
+        let mut st = Streamer::default();
+        st.press(led("G"), Trigger { style: Style::Crosshair, ..flash() });
+        st.release(led("G"));
+        let f = run(&mut st, t0, 0, 30, &on()).unwrap();
+        assert!(colour_of(&f, "A")[0] > 100 && colour_of(&f, "L")[0] > 100, "the row");
+        assert!(colour_of(&f, "T")[0] > 60 || colour_of(&f, "Y")[0] > 60, "the column");
+        assert_eq!(colour_of(&f, "Esc"), [0, 0, 0], "off the cross");
+        assert_eq!(run(&mut st, t0, 30, 2000, &on()), Some(black())); // fades out completely
+    }
+
+    #[test]
+    fn heat_builds_with_presses_and_cools_over_the_decay() {
+        let t0 = std::time::Instant::now();
+        let s = Settings { decay_ms: 1000, color: [0, 0, 255], ..on() };
+        let heat = Trigger { style: Style::Heatmap, ..flash() };
+        let mut st = Streamer::default();
+        st.press(led("W"), heat);
+        let one = colour_of(&run(&mut st, t0, 0, 20, &s).unwrap(), "W");
+        st.press(led("W"), heat);
+        st.press(led("W"), heat);
+        let three = colour_of(&run(&mut st, t0, 40, 20, &s).unwrap(), "W");
+        assert!(one[2] > 0 && one[0] == 0, "warm: the key's colour {:?}", one);
+        assert!(three[0] > 200, "hot: shifted to red {:?}", three);
+        let cooler = colour_of(&run(&mut st, t0, 60, 400, &s).unwrap(), "W");
+        assert!(cooler[0] < three[0]);
+        assert_eq!(run(&mut st, t0, 460, 1200, &s), Some(black())); // cooled down within the decay
+    }
+
+    #[test]
+    fn sparkle_lights_the_key_and_one_or_two_neighbours() {
+        let t0 = std::time::Instant::now();
+        let mut st = Streamer::default();
+        st.press(led("G"), Trigger { style: Style::Sparkle, ..flash() });
+        st.release(led("G"));
+        let f = run(&mut st, t0, 0, 120, &on()).unwrap();
+        let lit: Vec<&str> = crate::protocol::layout().iter().filter(|k| colour_of(&f, k.id) != [0, 0, 0]).map(|k| k.id).collect();
+        assert!(lit.contains(&"G"));
+        assert!((2..=3).contains(&lit.len()), "{:?}", lit);
+        for id in &lit {
+            assert!(["G", "F", "H", "T", "Y", "V", "B", "R", "U", "C", "N"].contains(id), "{} isn't next to G", id);
+        }
+        assert_eq!(run(&mut st, t0, 120, 1000, &on()), Some(black()));
+    }
+
+    #[test]
+    fn latch_toggles_and_stays() {
+        let t0 = std::time::Instant::now();
+        let latch = Trigger { style: Style::Latch, colour: Some([255, 128, 0]), cooldown_ms: 0 };
+        let mut st = Streamer::default();
+        st.press(led("Caps"), latch);
+        st.release(led("Caps"));
+        let f = run(&mut st, t0, 0, 3000, &on()).unwrap();
+        assert_eq!(colour_of(&f, "Caps"), [255, 128, 0]); // still on seconds later
+        assert_eq!(run(&mut st, t0, 3000, 500, &on()), None); // and nothing more is sent while it just sits there
+        st.press(led("Caps"), latch);
+        assert_eq!(run(&mut st, t0, 3500, 100, &on()), Some(black())); // off again
+    }
+
+    #[test]
+    fn cooldown_pulses_red_then_flashes_ready_then_ends() {
+        let t0 = std::time::Instant::now();
+        let s = Settings { color: [0, 255, 0], ..on() };
+        let cd = Trigger { style: Style::Cooldown, colour: None, cooldown_ms: 1000 };
+        let mut st = Streamer::default();
+        st.press(led("Q"), cd);
+        let counting = colour_of(&run(&mut st, t0, 0, 300, &s).unwrap(), "Q");
+        assert!(counting[0] > 50 && counting[1] == 0, "dim red while cooling {:?}", counting);
+        st.press(led("Q"), cd); // pressed again while cooling: ignored, not restarted
+        let mut ready = false;
+        let mut t = 300;
+        while t < 1950 {
+            if let Some(f) = st.tick(t0 + Duration::from_millis(t), Some(&black()), &s, false) {
+                if t >= 1000 && colour_of(&f, "Q") == [0, 255, 0] {
+                    ready = true;
+                }
+                assert!(t >= 1000 || colour_of(&f, "Q")[1] == 0, "not ready before 1 s");
+            }
+            t += 10;
+        }
+        assert!(ready, "flashes bright when ready");
+        assert_eq!(run(&mut st, t0, 1950, 200, &s), None); // done (the last frame was the base)
+        assert!(st.showing_frame());
+    }
+
+    #[test]
+    fn excluded_keys_trigger_nothing_and_own_colours_win() {
+        let mut p = Profile::new("t");
+        p.reactive = Settings { style: Style::Ripple, color: [255, 255, 255], ..on() };
+        p.reactive_keys = vec![
+            KeyReactive::off("LShift"),
+            KeyReactive::colour("W", [0, 229, 255]),
+            KeyReactive { id: "Caps".into(), style: Some(Style::Latch), ..Default::default() },
+        ];
+        assert_eq!(trigger_for(&p, led("LShift")), None); // no style at all
+        let w = trigger_for(&p, led("W")).unwrap();
+        assert_eq!((w.style, w.colour), (Style::Ripple, Some([0, 229, 255]))); // the profile's style, its own colour
+        assert_eq!(trigger_for(&p, led("Caps")).unwrap().style, Style::Latch);
+        assert_eq!(trigger_for(&p, led("A")).unwrap().colour, None);
+        // its own colour is what the effect shows, ripple included
+        let t0 = std::time::Instant::now();
+        let mut st = Streamer::default();
+        st.press(led("W"), w);
+        st.release(led("W"));
+        let f = run(&mut st, t0, 0, 120, &p.reactive).unwrap();
+        for id in ["W", "Q", "E", "S"] {
+            let c = colour_of(&f, id);
+            assert!(c == [0, 0, 0] || (c[0] == 0 && c[2] > 0), "{} {:?}: only the key's own colour", id, c);
+        }
+    }
+
+    #[test]
+    fn clearing_drops_latches_cooldowns_and_heat_at_once() {
+        let t0 = std::time::Instant::now();
+        let mut st = Streamer::default();
+        st.press(led("Caps"), Trigger { style: Style::Latch, ..flash() });
+        st.press(led("Q"), Trigger { style: Style::Cooldown, colour: None, cooldown_ms: 60_000 });
+        st.press(led("W"), Trigger { style: Style::Heatmap, ..flash() });
+        let f = run(&mut st, t0, 0, 50, &on()).unwrap();
+        assert!(["Caps", "Q", "W"].iter().all(|id| colour_of(&f, id) != [0, 0, 0]));
+        st.clear(); // exit or a profile switch
+        assert_eq!(run(&mut st, t0, 50, 40, &on()), Some(black())); // the very next frame is the plain base
     }
 
     #[test]
@@ -390,13 +840,13 @@ mod tests {
 
     #[test]
     fn streams_only_while_lit_then_restores_and_corrects_stale_colours() {
-        let s = Settings { enabled: true, color: [255, 255, 255], fade_ms: 200, ripple: false };
+        let s = Settings { enabled: true, color: [255, 255, 255], fade_ms: 200, ..Settings::default() };
         let base = vec![(1u8, [0, 0, 255]), (2u8, [0, 255, 0])];
         let t0 = std::time::Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut st = Streamer::default();
         assert_eq!(st.tick(at(0), Some(&base), &s, false), None); // idle: nothing sent
-        st.press(1, false, None);
+        st.press(1, flash());
         let f = st.tick(at(10), Some(&base), &s, false).unwrap();
         assert_eq!(f[0].1, [255, 255, 255]);
         assert_eq!(st.tick(at(30), Some(&base), &s, false), None); // held, unchanged: no resend
@@ -420,7 +870,7 @@ mod tests {
         assert_eq!(st.tick(at(2200), Some(&new_base), &s, false), None);
         // Reactive switched off: still corrects colours, but never flashes.
         let off = Settings { enabled: false, ..s.clone() };
-        st.press(2, false, None);
+        st.press(2, flash());
         assert_eq!(st.tick(at(2300), Some(&new_base), &off, false), None);
         // Replugged: the keyboard shows its own lighting; nothing to do until a key is pressed.
         st.reset();

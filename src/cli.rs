@@ -18,7 +18,8 @@ Usage:
   kludgekit keys caps=esc ...        remap keys in the active profile ('disabled' turns a key off,
                                      'macro1'..'macro7' plays a macro)
   kludgekit keys reset               every key back to normal (also clears key notes)
-  kludgekit reactive on|off [--color RRGGBB] [--fade MS] [--ripple on|off]
+  kludgekit reactive on|off [--color RRGGBB] [--fade MS] [--style STYLE] [--decay MS] [--cooldown SECONDS]
+                                     STYLE: flash ripple crosshair heatmap sparkle latch cooldown
                                      flash pressed keys (active profile)
   kludgekit macro list               macros in the active profile
   kludgekit macro show N             print macro N's script
@@ -295,11 +296,31 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 }
             }
             if let Some(v) = flags.get("ripple") {
-                p.reactive.ripple = match v.as_str() {
-                    "on" | "1" | "true" => true,
-                    "off" | "0" | "false" => false,
+                // older spelling of --style ripple / --style flash
+                p.reactive.style = match v.as_str() {
+                    "on" | "1" | "true" => crate::reactive::Style::Ripple,
+                    "off" | "0" | "false" => crate::reactive::Style::Flash,
                     _ => return fail("--ripple takes on or off".into()),
                 };
+            }
+            if let Some(v) = flags.get("style") {
+                match crate::reactive::Style::from_id(v) {
+                    Some(s) => p.reactive.style = s,
+                    None => return fail(format!("--style: use {}", crate::reactive::Style::ALL.iter().map(|s| s.id()).collect::<Vec<_>>().join(", "))),
+                }
+            }
+            if let Some(v) = flags.get("decay") {
+                match v.trim_end_matches("ms").parse::<u32>() {
+                    Ok(ms) if (crate::reactive::DECAY_MIN_MS..=crate::reactive::DECAY_MAX_MS).contains(&ms) => p.reactive.decay_ms = ms,
+                    _ => return fail(format!("--decay must be {}-{} ms", crate::reactive::DECAY_MIN_MS, crate::reactive::DECAY_MAX_MS)),
+                }
+            }
+            if let Some(v) = flags.get("cooldown") {
+                match v.trim_end_matches('s').parse::<f32>().map(|s| (s * 1000.0).round() as u32) {
+                    Ok(ms) if (crate::reactive::COOLDOWN_MIN_MS..=crate::reactive::COOLDOWN_MAX_MS).contains(&ms) => p.reactive.cooldown_ms = ms,
+                    _ => return fail(format!("--cooldown must be {}-{} seconds", crate::reactive::COOLDOWN_MIN_MS as f32 / 1000.0,
+                                             crate::reactive::COOLDOWN_MAX_MS / 1000)),
+                }
             }
             if let Some(f) = flags.get("fade") {
                 match f.trim_end_matches("ms").parse::<u32>() {
@@ -312,8 +333,9 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             if let Err(e) = st.save() {
                 return fail(e);
             }
-            println!("Reactive keys in \"{}\": {} (flash {}, fade {} ms{}){}", active, if r.enabled { "on" } else { "off" },
-                     store::color_hex(r.color), r.fade_ms, if r.ripple { ", ripple" } else { "" },
+            println!("Reactive keys in \"{}\": {} ({}, colour {}, fade {} ms, decay {} ms, cooldown {} s){}", active,
+                     if r.enabled { "on" } else { "off" }, r.style.label(),
+                     store::color_hex(r.color), r.fade_ms, r.decay_ms, r.cooldown_ms as f32 / 1000.0,
                      if r.enabled && !mode_ok { ". Note: only works with static, custom (per-key) or off lighting." } else { "" });
             0
         }

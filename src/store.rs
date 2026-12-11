@@ -338,7 +338,7 @@ pub struct Profile {
     pub reactive: crate::reactive::Settings,
     /// Per-key reactive settings: Some(colour) flashes that colour instead of the profile's,
     /// None means the key doesn't trigger. Keys not listed use the profile's.
-    pub reactive_keys: Vec<(String, Option<[u8; 3]>)>,
+    pub reactive_keys: Vec<crate::reactive::KeyReactive>,
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
@@ -435,23 +435,44 @@ impl Profile {
                         color: r.get("color").and_then(|v| v.str()).and_then(parse_color).unwrap_or(d.color),
                         fade_ms: r.get("fade_ms").and_then(|v| v.int()).unwrap_or(d.fade_ms as i64)
                             .clamp(crate::reactive::FADE_MIN_MS as i64, crate::reactive::FADE_MAX_MS as i64) as u32,
-                        ripple: r.get("ripple").and_then(|v| v.boolean()).unwrap_or(false),
+                        // "style"; files from before styles only have "ripple"
+                        style: r.get("style").and_then(|v| v.str()).and_then(crate::reactive::Style::from_id)
+                            .unwrap_or(if r.get("ripple").and_then(|v| v.boolean()).unwrap_or(false) {
+                                crate::reactive::Style::Ripple
+                            } else {
+                                crate::reactive::Style::Flash
+                            }),
+                        decay_ms: r.get("decay_ms").and_then(|v| v.int()).unwrap_or(d.decay_ms as i64)
+                            .clamp(crate::reactive::DECAY_MIN_MS as i64, crate::reactive::DECAY_MAX_MS as i64) as u32,
+                        cooldown_ms: r.get("cooldown_ms").and_then(|v| v.int()).unwrap_or(d.cooldown_ms as i64)
+                            .clamp(crate::reactive::COOLDOWN_MIN_MS as i64, crate::reactive::COOLDOWN_MAX_MS as i64) as u32,
                     },
                     None => d,
                 }
             },
             reactive_keys: {
-                let mut v: Vec<(String, Option<[u8; 3]>)> = Vec::new();
+                use crate::reactive::{KeyReactive, Style};
+                let mut v: Vec<KeyReactive> = Vec::new();
                 for (id, c) in j.get("reactive").and_then(|r| r.get("keys")).map(|k| k.obj()).unwrap_or(&[]) {
                     let Some(k) = protocol::key_by_id(id) else { continue };
+                    // null = no trigger; "#hex" = own colour; {"color", "style", "cooldown_ms"}
                     let setting = match c {
-                        Json::Null => Some(None),
-                        Json::Str(s) => parse_color(s).map(Some),
+                        Json::Null => Some(KeyReactive::off(k.id)),
+                        Json::Str(s) => parse_color(s).map(|c| KeyReactive::colour(k.id, c)),
+                        Json::Obj(_) => Some(KeyReactive {
+                            id: k.id.to_string(),
+                            off: false,
+                            color: c.get("color").and_then(|v| v.str()).and_then(parse_color),
+                            style: c.get("style").and_then(|v| v.str()).and_then(Style::from_id),
+                            cooldown_ms: c.get("cooldown_ms").and_then(|v| v.int()).map(|n| {
+                                n.clamp(crate::reactive::COOLDOWN_MIN_MS as i64, crate::reactive::COOLDOWN_MAX_MS as i64) as u32
+                            }),
+                        }).filter(|k| !k.is_inherit()),
                         _ => None,
                     };
                     if let Some(s) = setting {
-                        v.retain(|(o, _)| o != k.id);
-                        v.push((k.id.to_string(), s));
+                        v.retain(|o| o.id != k.id);
+                        v.push(s);
                     }
                 }
                 v
@@ -478,9 +499,31 @@ impl Profile {
             ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("reactive", json::obj(vec![
                 ("enabled", Json::Bool(self.reactive.enabled)), ("color", json::s(&color_hex(self.reactive.color))),
-                ("fade_ms", Json::Num(self.reactive.fade_ms as f64)), ("ripple", Json::Bool(self.reactive.ripple)),
-                ("keys", Json::Obj(self.reactive_keys.iter().map(|(k, c)| {
-                    (k.clone(), c.map(|c| json::s(&color_hex(c))).unwrap_or(Json::Null))
+                ("fade_ms", Json::Num(self.reactive.fade_ms as f64)),
+                ("style", json::s(self.reactive.style.id())),
+                // for older builds, which only know ripple on/off
+                ("ripple", Json::Bool(self.reactive.style == crate::reactive::Style::Ripple)),
+                ("decay_ms", json::n(self.reactive.decay_ms as i64)),
+                ("cooldown_ms", json::n(self.reactive.cooldown_ms as i64)),
+                ("keys", Json::Obj(self.reactive_keys.iter().map(|k| {
+                    let v = if k.off {
+                        Json::Null
+                    } else if k.style.is_none() && k.cooldown_ms.is_none() && k.color.is_some() {
+                        json::s(&color_hex(k.color.unwrap())) // the plain form older builds read too
+                    } else {
+                        let mut f = Vec::new();
+                        if let Some(c) = k.color {
+                            f.push(("color", json::s(&color_hex(c))));
+                        }
+                        if let Some(st) = k.style {
+                            f.push(("style", json::s(st.id())));
+                        }
+                        if let Some(ms) = k.cooldown_ms {
+                            f.push(("cooldown_ms", json::n(ms as i64)));
+                        }
+                        json::obj(f)
+                    };
+                    (k.id.clone(), v)
                 }).collect())),
             ])),
             ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
@@ -966,12 +1009,27 @@ mod reactive_settings_tests {
     #[test]
     fn reactive_settings_round_trip_and_clamp() {
         let mut p = Profile::new("x");
-        p.reactive = crate::reactive::Settings { enabled: true, color: [1, 2, 3], fade_ms: 99_999, ripple: true };
+        use crate::reactive::{KeyReactive, Style};
+        p.reactive = crate::reactive::Settings { enabled: true, color: [1, 2, 3], fade_ms: 99_999, style: Style::Ripple,
+                                                 decay_ms: 1, cooldown_ms: 8000 };
+        p.reactive_keys = vec![
+            KeyReactive::off("Tab"),
+            KeyReactive::colour("W", [0, 229, 255]),
+            KeyReactive { id: "Q".into(), off: false, color: Some([255, 0, 0]), style: Some(Style::Cooldown), cooldown_ms: Some(12_000) },
+            KeyReactive { id: "Caps".into(), style: Some(Style::Latch), ..Default::default() },
+        ];
         let back = Profile::from_json(&p.to_json()).unwrap();
         assert!(back.reactive.enabled);
         assert_eq!(back.reactive.color, [1, 2, 3]);
         assert_eq!(back.reactive.fade_ms, crate::reactive::FADE_MAX_MS);
-        assert!(back.reactive.ripple);
+        assert_eq!((back.reactive.style, back.reactive.decay_ms, back.reactive.cooldown_ms), (Style::Ripple, crate::reactive::DECAY_MIN_MS, 8000));
+        assert_eq!(back.reactive_keys, p.reactive_keys);
+        // older builds read "ripple" and the plain per-key forms
+        let j = p.to_json().to_string();
+        assert!(j.contains("\"ripple\":true") && j.contains("\"Tab\":null") && j.contains("\"W\":\"#00e5ff\""), "{}", j);
+        let older = Profile::from_json(&crate::json::parse(r##"{"name":"o","reactive":{"enabled":true,"ripple":true,"keys":{"W":"#ffffff","Tab":null}}}"##).unwrap()).unwrap();
+        assert_eq!(older.reactive.style, Style::Ripple);
+        assert_eq!(older.reactive_keys, vec![KeyReactive::colour("W", [255, 255, 255]), KeyReactive::off("Tab")]);
         let old = Profile::from_json(&crate::json::parse(r#"{"name":"old"}"#).unwrap()).unwrap();
         assert_eq!(old.reactive, crate::reactive::Settings::default()); // older files: off
         assert_eq!(back.hardware_fingerprints(), Profile::from_json(&Profile::new("x").to_json()).unwrap().hardware_fingerprints());

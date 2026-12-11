@@ -740,6 +740,8 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
         .and_then(|v| v.parse().ok()).unwrap_or(2u64).clamp(1, 10));
     loop {
         if crate::shutdown::requested() {
+            // Drop latches, cooldowns, heat and flashes at once: what's left is the base.
+            streamer.clear();
             effects.stop();
             // Leave the keyboard on the profile's resting colours, not mid-flash or mid-flame.
             if streamer.showing_frame() {
@@ -780,8 +782,8 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
                 eprintln!("lighting: \"{}\" runs the {} effect", p.name, crate::protocol::mode_label(&p.light.mode));
             }
             eprintln!("reactive keys: {}", if on {
-                format!("on for \"{}\" (flash {}, fade {} ms{}{})", p.name, crate::store::color_hex(p.reactive.color),
-                        p.reactive.fade_ms, if p.reactive.ripple { ", ripple" } else { "" },
+                format!("on for \"{}\" ({}, colour {}, fade {} ms{})", p.name, p.reactive.style.label(),
+                        crate::store::color_hex(p.reactive.color), p.reactive.fade_ms,
                         if p.reactive_keys.is_empty() { String::new() } else { format!(", {} keys set individually", p.reactive_keys.len()) })
             } else if p.reactive.enabled {
                 format!("off: \"{}\" uses the {} effect, which runs inside the keyboard", p.name, p.light.mode)
@@ -798,8 +800,8 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             for u in down {
                 if let Some(led) = map.get(&u) {
                     // a key set to "no trigger" doesn't flash or start a ripple
-                    if let Some(colour) = trigger_for(&p, *led) {
-                        streamer.press(*led, p.reactive.ripple, colour);
+                    if let Some(t) = trigger_for(&p, *led) {
+                        streamer.press(*led, t);
                     }
                 }
             }
@@ -813,6 +815,11 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             keys.clear();
             streamer.reset(); // a replugged keyboard shows its own lighting again
             kb = None;
+        }
+        // Another profile: its keys may mean something else, so latches, cooldowns and heat end.
+        if last_profile.as_ref().map(|l| l.name != p.name).unwrap_or(false) {
+            streamer.clear();
+            keys.clear();
         }
         let now = Instant::now();
         let base = base_colours(&p);
