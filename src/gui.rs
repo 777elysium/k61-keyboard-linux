@@ -36,6 +36,18 @@ struct Recording {
     pauses: bool,
 }
 
+/// Does the keyboard show the selected profile?
+#[derive(PartialEq)]
+enum KbState {
+    /// Nothing written by KludgeKit yet (or the record was lost).
+    Unknown,
+    Matches,
+    /// Another saved profile's lighting and keys are on the keyboard.
+    Shows(String),
+    /// Edited since it was last sent (or showing something unsaved, like dimmed lighting).
+    Differs,
+}
+
 enum Dialog {
     None,
     New(String),
@@ -61,6 +73,9 @@ struct App {
     map_text: String,
     map_clear_others: bool,
     remap_key: Option<&'static str>,
+    /// Fingerprints of what the keyboard last accepted (lighting, keys), re-read every second.
+    written: (Option<u64>, Option<u64>),
+    written_read: std::time::Instant,
     note_text: String,
     macro_slot: u8,
     recording: Option<Recording>,
@@ -127,6 +142,8 @@ impl App {
             map_text: String::new(),
             map_clear_others: false,
             remap_key: None,
+            written: (None, None),
+            written_read: std::time::Instant::now() - Duration::from_secs(10),
             note_text: String::new(),
             macro_slot: 1,
             recording: None,
@@ -147,6 +164,50 @@ impl App {
         };
         app.load_bind_text();
         app
+    }
+
+    /// Whether the keyboard matches the selected profile, from what it last accepted.
+    fn keyboard_state(&mut self) -> KbState {
+        if self.written_read.elapsed() > Duration::from_secs(1) {
+            self.written = (kludgekit::device::written(protocol::SEC_LIGHT), kludgekit::device::written(protocol::SEC_KEYMAP));
+            self.written_read = std::time::Instant::now();
+        }
+        let (Some(light), Some(keys)) = self.written else { return KbState::Unknown };
+        if self.profile().hardware_fingerprints() == (light, keys) {
+            return KbState::Matches;
+        }
+        match self.store.profiles.iter().find(|p| p.hardware_fingerprints() == (light, keys)) {
+            Some(other) => KbState::Shows(other.name.clone()),
+            None => KbState::Differs,
+        }
+    }
+
+    /// The header's Apply profile button and its badge, reachable from every tab.
+    fn apply_profile_button(&mut self, ui: &mut egui::Ui) {
+        let is_active = self.profile().name == self.store.settings.active;
+        let state = self.keyboard_state();
+        let name = self.profile().name.clone();
+        let (text, fill, badge, tip): (&str, Option<Color32>, Option<String>, String) = match (&state, is_active) {
+            (KbState::Matches, true) => ("Applied \u{2713}", None, None,
+                "The keyboard already shows this profile. Click to send it again.".into()),
+            (KbState::Differs, true) => ("\u{25CF} Apply profile", Some(ACCENT), Some("Unapplied changes".into()),
+                "You've changed lighting or keys since this profile was last sent. Macro scripts apply by themselves.".into()),
+            (KbState::Shows(other), true) => ("\u{25CF} Apply profile", Some(ACCENT), Some(format!("Keyboard shows \u{201c}{}\u{201d}", other)),
+                "Another profile is on the keyboard (a game profile, maybe). Click to send this one.".into()),
+            (_, false) => ("Apply profile", Some(ACCENT), None,
+                format!("Make \u{201c}{}\u{201d} the active profile and send its lighting and keys to the keyboard.", name)),
+            (KbState::Unknown, true) => ("Apply profile", None, None, "Send this profile's lighting and keys to the keyboard.".into()),
+        };
+        let mut b = egui::Button::new(RichText::new(text).strong()).min_size(vec2(120.0, 26.0));
+        if let Some(f) = fill {
+            b = b.fill(f);
+        }
+        if ui.add_enabled(!self.busy, b).on_hover_text(tip).clicked() {
+            self.activate(Cmd::Apply);
+        }
+        if let Some(t) = badge {
+            ui.label(RichText::new(t).small().color(WARN));
+        }
     }
 
     fn profile(&self) -> &Profile {
@@ -251,6 +312,7 @@ impl App {
         ui.label(RichText::new("PROFILES").small().color(Color32::GRAY));
         ui.add_space(4.0);
         let mut clicked = None;
+        let mut activate = false;
         egui::ScrollArea::vertical().max_height((ui.available_height() - 130.0).max(80.0)).show(ui, |ui| {
             for (i, p) in self.store.profiles.iter().enumerate() {
                 let mut text = p.name.clone();
@@ -264,8 +326,14 @@ impl App {
                 if p.is_bound() {
                     rt = rt.color(WARN);
                 }
-                if ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(i == self.sel, rt)).clicked() {
+                let r = ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(i == self.sel, rt))
+                    .on_hover_text("Double-click to make it active and send it to the keyboard");
+                if r.clicked() {
                     clicked = Some(i);
+                }
+                if r.double_clicked() {
+                    clicked = Some(i);
+                    activate = true;
                 }
             }
         });
@@ -273,6 +341,9 @@ impl App {
             self.sel = i;
             self.remap_key = None;
             self.load_bind_text();
+            if activate && !self.busy {
+                self.activate(Cmd::Apply);
+            }
         }
         ui.add_space(8.0);
         ui.separator();
@@ -1139,7 +1210,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&self.store.profiles[self.sel].name).heading());
-                ui.add_space(16.0);
+                ui.add_space(8.0);
+                self.apply_profile_button(ui);
+                ui.add_space(12.0);
                 for (tab, label) in [(Tab::Lighting, "Lighting"), (Tab::PerKey, "Per-key colours"), (Tab::Keys, "Keys"),
                                      (Tab::Macros, "Macros"), (Tab::Game, "Game"), (Tab::Settings, "Settings")] {
                     ui.selectable_value(&mut self.tab, tab, label);

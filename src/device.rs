@@ -116,6 +116,33 @@ impl Drop for Keyboard {
     }
 }
 
+/// FNV-1a fingerprint of a section's bytes.
+pub fn fingerprint(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
+fn written_file() -> std::path::PathBuf {
+    crate::store::config_dir().join("written.json")
+}
+
+/// Remember the fingerprint of a section the keyboard accepted, whoever wrote it (app, helper,
+/// command line). The window compares it with the profile on screen to show unapplied changes.
+pub(crate) fn record_written(section: u8, data: &[u8]) {
+    let mut items: Vec<(String, crate::json::Json)> = std::fs::read_to_string(written_file()).ok()
+        .and_then(|t| crate::json::parse(&t)).map(|j| j.obj().to_vec()).unwrap_or_default();
+    let key = format!("{:02x}", section);
+    items.retain(|(k, _)| *k != key);
+    items.push((key, crate::json::s(&format!("{:016x}", fingerprint(data)))));
+    let _ = std::fs::create_dir_all(crate::store::config_dir());
+    let _ = std::fs::write(written_file(), crate::json::Json::Obj(items).to_string());
+}
+
+/// Fingerprint of the last section written, per section, if known.
+pub fn written(section: u8) -> Option<u64> {
+    let j = crate::json::parse(&std::fs::read_to_string(written_file()).ok()?)?;
+    u64::from_str_radix(j.get(&format!("{:02x}", section))?.str()?, 16).ok()
+}
+
 thread_local! {
     /// This thread already holds the device lock (inside `exclusive`).
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

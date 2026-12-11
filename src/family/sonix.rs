@@ -238,6 +238,7 @@ impl Keyboard {
         }
         if !self.is_dry_run() {
             crate::store::mark_written();
+            crate::device::record_written(section, data);
         }
         Ok(status)
     }

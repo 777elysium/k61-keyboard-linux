@@ -338,6 +338,14 @@ impl Profile {
         ])
     }
 
+    /// Fingerprints of the (lighting, key-map) sections this profile sends, to compare with what
+    /// the keyboard last accepted (device::written).
+    pub fn hardware_fingerprints(&self) -> (u64, u64) {
+        let light = protocol::build_light_section(&self.light.to_light(), &self.per_key_leds());
+        let keys = protocol::build_keymap_section(&self.keymap());
+        (crate::device::fingerprint(&light), crate::device::fingerprint(&keys))
+    }
+
     pub fn macro_slot(&self, slot: u8) -> Option<&Macro> {
         self.macros.iter().find(|m| m.slot == slot)
     }
@@ -707,5 +715,26 @@ mod color_map_tests {
         let (from_profile, _) = parse_color_map(&p.to_json().to_string()).unwrap();
         assert_eq!(from_profile.len(), 2);
         assert_eq!(color_map_json(&[]), "{}");
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn only_changes_that_reach_the_keyboard_count_as_unapplied() {
+        let mut p = Profile::new("PoE 2");
+        let base = p.hardware_fingerprints();
+        p.notes.push(("Q".into(), "flask".into()));
+        p.set_macro(1, "rotation", "keys 1 2 3");
+        assert_eq!(p.hardware_fingerprints(), base, "notes and macro scripts never reach the keyboard");
+        p.per_key.push(("Q".into(), [1, 2, 3]));
+        assert_eq!(p.hardware_fingerprints(), base, "per-key colours only count in per-key mode");
+        p.light.mode = "custom".into();
+        assert_ne!(p.hardware_fingerprints().0, base.0);
+        assert_eq!(p.hardware_fingerprints().1, base.1);
+        p.keys.push(("Caps".into(), "Macro 1".into()));
+        assert_ne!(p.hardware_fingerprints().1, base.1);
     }
 }
