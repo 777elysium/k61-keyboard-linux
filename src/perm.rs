@@ -93,3 +93,23 @@ mod tests {
         assert!(RULE_TEXT.contains("KERNEL==\"uinput\""));
     }
 }
+
+/// Whether macros can type: write access to /dev/uinput. Checked without opening it.
+pub fn uinput_access() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn access(path: *const std::os::raw::c_char, mode: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        if !std::path::Path::new("/dev/uinput").exists() {
+            return Err("/dev/uinput is missing: the uinput kernel module isn't loaded (sudo modprobe uinput).".into());
+        }
+        let path = std::ffi::CString::new("/dev/uinput").unwrap();
+        if unsafe { access(path.as_ptr(), 2 /* W_OK */) } != 0 {
+            return Err("Macros need permission to type. Click Allow access (installs the udev rule).".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Macros work on Linux only for now.".into())
+}

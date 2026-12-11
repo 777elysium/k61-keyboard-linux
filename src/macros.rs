@@ -1,0 +1,343 @@
+//! Software macros.
+//!
+//! A macro key is remapped *in the keyboard* to send one of seven spare function keys (F14–F19,
+//! F24). The background helper watches the keyboard's own key reports, and when it sees one it
+//! types the macro through a virtual keyboard (uinput, see `uinput.rs`). Nothing about the macro
+//! is stored in the keyboard, so macros work while the helper runs on this computer.
+//!
+//! Why those keys: in the standard Linux keymap F13 is "Tools" (GNOME opens Settings with it),
+//! F20 mutes the microphone and F21–F23 control the touchpad. F14–F18 are "Launch5–9", which
+//! desktops don't bind by default, and F19 and F24 do nothing.
+//!
+//! A macro is a short script, one step per line:
+//!   text Hello there!     types the text (US keyboard layout)
+//!   keys ctrl+shift+t     presses a key combination; several combos may follow on one line
+//!   wait 250              pauses, in milliseconds (up to 10000)
+//!   # comment
+//! Text and keys are typed as key presses, so they go to whichever window has focus.
+
+/// Number of macro slots per profile.
+pub const SLOTS: u8 = 7;
+/// HID usage each slot's key sends: F14–F19 and F24.
+pub const TRIGGERS: [u8; SLOTS as usize] = [0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x73];
+
+const MAX_STEPS: usize = 200;
+const MAX_TEXT: usize = 2000;
+const MAX_WAIT: u32 = 10_000;
+
+pub fn trigger_name(slot: u8) -> &'static str {
+    ["F14", "F15", "F16", "F17", "F18", "F19", "F24"][(slot.clamp(1, SLOTS) - 1) as usize]
+}
+
+/// Slot (1-based) for a HID usage, if it's a macro trigger.
+pub fn slot_for_usage(usage: u8) -> Option<u8> {
+    TRIGGERS.iter().position(|u| *u == usage).map(|i| i as u8 + 1)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Text(String),
+    /// Modifier key codes and the main key code (Linux input codes).
+    Combo(Vec<u16>, u16),
+    Wait(u32),
+}
+
+/// What the virtual keyboard does, in order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Down(u16),
+    Up(u16),
+    Sleep(u32),
+}
+
+// Linux input key codes (linux/input-event-codes.h).
+pub const KEY_LEFTSHIFT: u16 = 42;
+const MODS: [(&str, u16); 10] = [
+    ("ctrl", 29), ("control", 29), ("shift", 42), ("alt", 56), ("super", 125), ("win", 125),
+    ("meta", 125), ("altgr", 100), ("rctrl", 97), ("rshift", 54),
+];
+
+/// Named keys for `keys` steps.
+pub const KEYS: [(&str, u16); 72] = [
+    ("esc", 1), ("escape", 1), ("minus", 12), ("equal", 13), ("backspace", 14), ("tab", 15),
+    ("enter", 28), ("return", 28), ("space", 57), ("capslock", 58),
+    ("leftbrace", 26), ("rightbrace", 27), ("semicolon", 39), ("apostrophe", 40), ("grave", 41),
+    ("backslash", 43), ("comma", 51), ("dot", 52), ("period", 52), ("slash", 53),
+    ("f1", 59), ("f2", 60), ("f3", 61), ("f4", 62), ("f5", 63), ("f6", 64), ("f7", 65), ("f8", 66),
+    ("f9", 67), ("f10", 68), ("f11", 87), ("f12", 88), ("f13", 183), ("f14", 184), ("f15", 185),
+    ("f16", 186), ("f17", 187), ("f18", 188), ("f19", 189), ("f20", 190), ("f21", 191), ("f22", 192),
+    ("f23", 193), ("f24", 194),
+    ("printscreen", 99), ("scrolllock", 70), ("pause", 119), ("insert", 110), ("delete", 111),
+    ("home", 102), ("end", 107), ("pageup", 104), ("pagedown", 109),
+    ("up", 103), ("down", 108), ("left", 105), ("right", 106), ("menu", 127), ("numlock", 69),
+    ("mute", 113), ("volumedown", 114), ("volumeup", 115), ("playpause", 164), ("nextsong", 163),
+    ("previoussong", 165), ("stopcd", 166),
+    ("leftctrl", 29), ("leftshift", 42), ("leftalt", 56), ("rightctrl", 97), ("rightalt", 100), ("leftmeta", 125),
+];
+
+const LETTERS: [u16; 26] = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44];
+const DIGITS: [u16; 10] = [11, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // 0-9
+
+/// Key code and whether Shift is needed for one character, on a US layout.
+pub fn char_key(c: char) -> Option<(u16, bool)> {
+    Some(match c {
+        'a'..='z' => (LETTERS[(c as u8 - b'a') as usize], false),
+        'A'..='Z' => (LETTERS[(c as u8 - b'A') as usize], true),
+        '0'..='9' => (DIGITS[(c as u8 - b'0') as usize], false),
+        ' ' => (57, false),
+        '\t' => (15, false),
+        ')' => (11, true), '!' => (2, true), '@' => (3, true), '#' => (4, true), '$' => (5, true),
+        '%' => (6, true), '^' => (7, true), '&' => (8, true), '*' => (9, true), '(' => (10, true),
+        '-' => (12, false), '_' => (12, true), '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true), ']' => (27, false), '}' => (27, true),
+        ';' => (39, false), ':' => (39, true), '\'' => (40, false), '"' => (40, true),
+        '`' => (41, false), '~' => (41, true), '\\' => (43, false), '|' => (43, true),
+        ',' => (51, false), '<' => (51, true), '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        _ => return None,
+    })
+}
+
+fn key_code(name: &str) -> Option<u16> {
+    let n = name.to_ascii_lowercase();
+    if n.len() == 1 {
+        let c = n.chars().next()?;
+        if c.is_ascii_alphanumeric() {
+            return char_key(c).map(|k| k.0);
+        }
+    }
+    KEYS.iter().find(|(k, _)| *k == n).map(|(_, c)| *c)
+}
+
+fn parse_combo(s: &str) -> Result<Step, String> {
+    let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    let (main, mods) = parts.split_last().ok_or("empty key combination")?;
+    let mut m = Vec::new();
+    for p in mods {
+        let code = MODS.iter().find(|(n, _)| n.eq_ignore_ascii_case(p)).map(|(_, c)| *c)
+            .ok_or_else(|| format!("\"{}\" isn't a modifier (ctrl, shift, alt, super)", p))?;
+        if !m.contains(&code) {
+            m.push(code);
+        }
+    }
+    let code = MODS.iter().find(|(n, _)| n.eq_ignore_ascii_case(main)).map(|(_, c)| *c)
+        .or_else(|| key_code(main))
+        .ok_or_else(|| format!("unknown key \"{}\"", main))?;
+    Ok(Step::Combo(m, code))
+}
+
+/// Parse a macro script. Errors name the line.
+pub fn parse(script: &str) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    let mut text_len = 0;
+    for (n, raw) in script.lines().enumerate() {
+        let line = raw.trim_start();
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let at = |e: String| format!("line {}: {}", n + 1, e);
+        let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        match cmd.to_ascii_lowercase().as_str() {
+            "text" => {
+                if let Some(c) = rest.chars().find(|c| char_key(*c).is_none()) {
+                    return Err(at(format!("can't type \"{}\" (US keyboard characters only)", c)));
+                }
+                text_len += rest.chars().count();
+                steps.push(Step::Text(rest.to_string()));
+            }
+            "keys" | "key" => {
+                if rest.trim().is_empty() {
+                    return Err(at("which keys? e.g. keys ctrl+c".into()));
+                }
+                for combo in rest.split_whitespace() {
+                    steps.push(parse_combo(combo).map_err(at)?);
+                }
+            }
+            "wait" => {
+                let ms: u32 = rest.trim().trim_end_matches("ms").parse()
+                    .map_err(|_| at("wait needs a number of milliseconds".into()))?;
+                if ms > MAX_WAIT {
+                    return Err(at(format!("waits are limited to {} ms", MAX_WAIT)));
+                }
+                steps.push(Step::Wait(ms));
+            }
+            other => return Err(at(format!("\"{}\" isn't a step (use text, keys or wait)", other))),
+        }
+    }
+    if steps.len() > MAX_STEPS {
+        return Err(format!("too many steps (limit {})", MAX_STEPS));
+    }
+    if text_len > MAX_TEXT {
+        return Err(format!("too much text (limit {} characters)", MAX_TEXT));
+    }
+    Ok(steps)
+}
+
+/// The key presses for a parsed macro. Every key pressed is released again.
+pub fn actions(steps: &[Step]) -> Vec<Action> {
+    let mut a = Vec::new();
+    let tap = |a: &mut Vec<Action>, mods: &[u16], code: u16| {
+        for m in mods {
+            a.push(Action::Down(*m));
+        }
+        a.push(Action::Down(code));
+        a.push(Action::Up(code));
+        for m in mods.iter().rev() {
+            a.push(Action::Up(*m));
+        }
+    };
+    for s in steps {
+        match s {
+            Step::Text(t) => {
+                for c in t.chars() {
+                    if let Some((code, shift)) = char_key(c) {
+                        tap(&mut a, if shift { &[KEY_LEFTSHIFT] } else { &[] }, code);
+                    }
+                }
+            }
+            Step::Combo(mods, code) => tap(&mut a, mods, *code),
+            Step::Wait(ms) => a.push(Action::Sleep(*ms)),
+        }
+    }
+    a
+}
+
+/// Every key code the virtual keyboard may need to send.
+pub fn all_codes() -> Vec<u16> {
+    let mut v: Vec<u16> = KEYS.iter().map(|k| k.1).chain(MODS.iter().map(|m| m.1))
+        .chain(LETTERS).chain(DIGITS).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// HID usages currently held down, from one key report: the 8-byte boot report
+/// (modifiers, reserved, six keys) or the RK61's bitmap report (ID 1, one bit per usage).
+pub fn pressed_usages(report: &[u8]) -> Option<Vec<u8>> {
+    match report.len() {
+        8 => Some(report[2..8].iter().copied().filter(|u| *u > 3).collect()),
+        n if n >= 2 && report[0] == 1 && n <= 32 => {
+            let mut v = Vec::new();
+            for (i, b) in report[1..].iter().enumerate() {
+                for bit in 0..8 {
+                    if b & (1 << bit) != 0 {
+                        v.push((i * 8 + bit) as u8);
+                    }
+                }
+            }
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Turns one interface's stream of key reports into macro slot presses (one per press, not per
+/// repeat). Use one per hidraw node: each interface reports only its own keys.
+#[derive(Default)]
+pub struct TriggerWatch {
+    held: Vec<u8>,
+}
+
+impl TriggerWatch {
+    pub fn feed(&mut self, report: &[u8]) -> Vec<u8> {
+        let Some(now) = pressed_usages(report) else { return Vec::new() };
+        let now: Vec<u8> = now.into_iter().filter(|u| slot_for_usage(*u).is_some()).collect();
+        let fresh = now.iter().filter(|u| !self.held.contains(u)).filter_map(|u| slot_for_usage(*u)).collect();
+        self.held = now;
+        fresh
+    }
+}
+
+/// A short, readable description of a macro, for the window and the CLI.
+pub fn summary(script: &str) -> String {
+    match parse(script) {
+        Err(e) => format!("problem: {}", e),
+        Ok(s) if s.is_empty() => "empty".into(),
+        Ok(s) => {
+            let texts = s.iter().filter(|x| matches!(x, Step::Text(_))).count();
+            let combos = s.iter().filter(|x| matches!(x, Step::Combo(..))).count();
+            let mut parts = Vec::new();
+            if texts > 0 {
+                parts.push(format!("{} text", texts));
+            }
+            if combos > 0 {
+                parts.push(format!("{} key press{}", combos, if combos == 1 { "" } else { "es" }));
+            }
+            parts.join(", ")
+        }
+    }
+}
+
+/// A key name for a script, from an egui-style key name ("A", "Enter", "ArrowUp", "F5").
+pub fn script_key_name(egui_name: &str) -> Option<String> {
+    let n = egui_name.to_ascii_lowercase();
+    let mapped = match n.as_str() {
+        "arrowup" => "up", "arrowdown" => "down", "arrowleft" => "left", "arrowright" => "right",
+        "escape" => "esc", "pageup" => "pageup", "pagedown" => "pagedown", "minus" => "minus",
+        "equals" | "plus" => "equal", "openbracket" => "leftbrace", "closebracket" => "rightbrace",
+        "semicolon" => "semicolon", "quote" => "apostrophe", "backtick" => "grave", "comma" => "comma",
+        "period" => "dot", "slash" => "slash", "backslash" => "backslash",
+        other => other,
+    };
+    let mapped = mapped.strip_prefix("num").filter(|d| d.len() == 1).unwrap_or(mapped);
+    key_code(mapped).map(|_| mapped.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scripts_and_reports_the_bad_line() {
+        let s = parse("# greet\ntext Hi!\nkeys ctrl+shift+t enter\nwait 50ms\n").unwrap();
+        assert_eq!(s, vec![
+            Step::Text("Hi!".into()),
+            Step::Combo(vec![29, 42], 20),
+            Step::Combo(vec![], 28),
+            Step::Wait(50),
+        ]);
+        assert!(parse("text café").unwrap_err().starts_with("line 1"));
+        assert!(parse("ok\n").unwrap_err().contains("isn't a step"));
+        assert!(parse("\nkeys hyper+x").unwrap_err().starts_with("line 2"));
+        assert!(parse("wait 999999").unwrap_err().contains("limited"));
+        assert!(parse("keys").is_err());
+    }
+
+    #[test]
+    fn every_key_pressed_is_released_in_reverse_order() {
+        let a = actions(&parse("keys ctrl+alt+delete\ntext A").unwrap());
+        assert_eq!(a, vec![
+            Action::Down(29), Action::Down(56), Action::Down(111), Action::Up(111), Action::Up(56), Action::Up(29),
+            Action::Down(42), Action::Down(30), Action::Up(30), Action::Up(42),
+        ]);
+        for code in all_codes() {
+            let downs = a.iter().filter(|x| **x == Action::Down(code)).count();
+            assert_eq!(downs, a.iter().filter(|x| **x == Action::Up(code)).count());
+        }
+    }
+
+    #[test]
+    fn spots_trigger_keys_in_both_report_types_once_per_press() {
+        let mut w = TriggerWatch::default();
+        assert_eq!(w.feed(&[0, 0, 0x69, 0, 0, 0, 0, 0]), vec![1]); // F14 down
+        assert_eq!(w.feed(&[0, 0, 0x69, 0x04, 0, 0, 0, 0]), Vec::<u8>::new()); // still held, A added
+        assert_eq!(w.feed(&[0, 0, 0, 0, 0, 0, 0, 0]), Vec::<u8>::new()); // released
+        let mut w = TriggerWatch::default(); // the bitmap interface has its own watcher
+        let mut bitmap = [0u8; 16];
+        bitmap[0] = 1; // report ID 1
+        bitmap[1 + 0x73 / 8] |= 1 << (0x73 % 8); // F24
+        assert_eq!(w.feed(&bitmap), vec![7]);
+        assert_eq!(w.feed(&[0, 0, 0x3A, 0, 0, 0, 0, 0]), Vec::<u8>::new()); // F1 isn't a trigger
+        assert_eq!(trigger_name(1), "F14");
+        assert_eq!(slot_for_usage(0x68), None); // F13 is never used
+    }
+
+    #[test]
+    fn maps_recorded_key_names() {
+        assert_eq!(script_key_name("ArrowUp").as_deref(), Some("up"));
+        assert_eq!(script_key_name("F5").as_deref(), Some("f5"));
+        assert_eq!(script_key_name("Num7").as_deref(), Some("7"));
+        assert_eq!(script_key_name("A").as_deref(), Some("a"));
+        assert_eq!(script_key_name("BrowserBack"), None);
+    }
+}

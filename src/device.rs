@@ -60,6 +60,10 @@ impl Keyboard {
         Ok(Keyboard { node, handle: Some(handle), dry_run, verbose })
     }
 
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
     fn show(&self, tag: &str, buf: &[u8]) {
         if self.verbose {
             println!("  {} {} ...", tag, hex(buf));

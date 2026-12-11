@@ -9,6 +9,7 @@ pub mod family;
 pub mod games;
 pub mod json;
 pub mod layer;
+pub mod macros;
 pub mod models;
 pub mod perm;
 pub mod presets;
@@ -18,4 +19,5 @@ pub mod service;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod tray;
+pub mod uinput;
 pub mod worker;

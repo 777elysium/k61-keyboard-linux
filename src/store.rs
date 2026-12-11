@@ -46,6 +46,24 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// Marker: KludgeKit has written settings to a keyboard on this computer at least once. Until then
+/// the helper leaves the keyboard alone at login, so a fresh install never overwrites lighting the
+/// user hasn't chosen in the app.
+pub fn written_marker() -> PathBuf {
+    config_dir().join("written-to-keyboard")
+}
+
+pub fn has_written() -> bool {
+    written_marker().exists()
+}
+
+pub fn mark_written() {
+    if !has_written() {
+        let _ = std::fs::create_dir_all(config_dir());
+        let _ = std::fs::write(written_marker(), "");
+    }
+}
+
 /// Copy settings and profiles from before the rename, once. The old folder is left as it was,
 /// so going back to an older version still finds its settings.
 pub fn migrate_old_config() {
@@ -54,6 +72,7 @@ pub fn migrate_old_config() {
         let tmp = new.with_file_name("kludgekit.migrating");
         let _ = std::fs::remove_dir_all(&tmp);
         if copy_dir(&old, &tmp).is_ok() {
+            let _ = std::fs::write(tmp.join("written-to-keyboard"), ""); // the old app wrote to it
             let _ = std::fs::rename(&tmp, &new);
         }
     }
@@ -67,9 +86,17 @@ fn old_config_dir() -> PathBuf {
     }
 }
 
+/// "#ff8800", "ff8800" or the short form "#f80".
 pub fn parse_color(c: &str) -> Option<[u8; 3]> {
     let h = c.trim().trim_start_matches('#');
-    if h.len() != 6 || !h.is_ascii() {
+    if !h.is_ascii() {
+        return None;
+    }
+    if h.len() == 3 {
+        let long: String = h.chars().flat_map(|ch| [ch, ch]).collect();
+        return parse_color(&long);
+    }
+    if h.len() != 6 {
         return None;
     }
     let mut out = [0u8; 3];
@@ -137,6 +164,59 @@ impl LightSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Macro {
+    pub slot: u8,
+    pub name: String,
+    pub script: String,
+}
+
+/// Parse a pasted colour map: `{"Esc": "#ff0000", "Q": "00ff88", "Space": [0, 128, 255]}`, or a
+/// whole profile file (its "per_key" is used). Keys match by id or by keycap label. Returns the
+/// colours and any names that aren't keys on this keyboard.
+pub fn parse_color_map(text: &str) -> Result<(Vec<(String, [u8; 3])>, Vec<String>), String> {
+    let j = json::parse(text.trim()).ok_or("That isn't valid JSON. Expected something like {\"Esc\": \"#ff0000\"}.")?;
+    let map = match j.get("per_key") {
+        Some(pk) => pk,
+        None => &j,
+    };
+    let Json::Obj(items) = map else { return Err("Expected a JSON object of key names and colours.".into()) };
+    let (mut colours, mut unknown) = (Vec::new(), Vec::new());
+    for (name, v) in items {
+        let key = protocol::key_by_id(name)
+            .or_else(|| protocol::layout().iter().find(|k| k.label.eq_ignore_ascii_case(name)));
+        let colour = match v {
+            Json::Str(s) => parse_color(s),
+            Json::Arr(a) if a.len() == 3 => {
+                let c: Vec<u8> = a.iter().filter_map(|x| x.int()).filter(|n| (0..=255).contains(n)).map(|n| n as u8).collect();
+                if c.len() == 3 { Some([c[0], c[1], c[2]]) } else { None }
+            }
+            _ => None,
+        };
+        match (key, colour) {
+            (Some(k), Some(c)) => {
+                colours.retain(|(id, _): &(String, [u8; 3])| id != k.id);
+                colours.push((k.id.to_string(), c));
+            }
+            (Some(_), None) => return Err(format!("\"{}\": colours look like \"#ff8800\" or [255, 136, 0].", name)),
+            (None, _) => unknown.push(name.clone()),
+        }
+    }
+    Ok((colours, unknown))
+}
+
+/// A profile's per-key colours as a readable JSON map, one key per line, in keyboard order.
+pub fn color_map_json(per_key: &[(String, [u8; 3])]) -> String {
+    let lines: Vec<String> = protocol::layout().iter()
+        .filter_map(|k| per_key.iter().find(|(id, _)| id == k.id).map(|(id, c)| (id, c)))
+        .map(|(id, c)| format!("  {}: {}", json::s(id).to_string(), json::s(&color_hex(*c)).to_string()))
+        .collect();
+    if lines.is_empty() { "{}".into() } else { format!("{{\n{}\n}}", lines.join(",\n")) }
+}
+
+/// Longest macro name, in characters.
+pub const MACRO_NAME_MAX: usize = 30;
+
 /// Longest key note, in characters.
 pub const NOTE_MAX: usize = 40;
 
@@ -150,6 +230,8 @@ pub struct Profile {
     pub keys: Vec<(String, String)>,
     /// Notes shown on keys in the app, e.g. "grenade" (key id, text). Never sent to the keyboard.
     pub notes: Vec<(String, String)>,
+    /// Software macros by slot (1–7); a key set to "Macro N" plays slot N. See macros.rs.
+    pub macros: Vec<Macro>,
     /// Switch to this profile when one of these processes runs (Linux), or Steam game IDs.
     pub processes: Vec<String>,
     pub steam_ids: Vec<String>,
@@ -158,7 +240,7 @@ pub struct Profile {
 impl Profile {
     pub fn new(name: &str) -> Profile {
         Profile { name: name.into(), light: LightSettings::default(), per_key: Vec::new(), keys: Vec::new(),
-                  notes: Vec::new(), processes: Vec::new(), steam_ids: Vec::new() }
+                  notes: Vec::new(), macros: Vec::new(), processes: Vec::new(), steam_ids: Vec::new() }
     }
 
     pub fn is_bound(&self) -> bool {
@@ -176,7 +258,7 @@ impl Profile {
                 per_key.push((k.id.to_string(), rgb));
             }
         }
-        let names: Vec<String> = protocol::targets().into_iter().map(|t| t.0).collect();
+        let names: Vec<String> = protocol::all_targets().into_iter().map(|t| t.0).collect();
         let mut keys = Vec::new();
         for (id, t) in j.get("keys").map(|v| v.obj()).unwrap_or(&[]) {
             if let (Some(k), Some(t)) = (protocol::key_by_id(id), t.str()) {
@@ -194,6 +276,19 @@ impl Profile {
                 }
             }
         }
+        let mut macros: Vec<Macro> = Vec::new();
+        if let Some(Json::Arr(items)) = j.get("macros") {
+            for m in items {
+                let slot = m.get("slot").and_then(|v| v.int()).unwrap_or(0);
+                let script = m.get("script").and_then(|v| v.str()).unwrap_or("").to_string();
+                if (1..=crate::macros::SLOTS as i64).contains(&slot) && !macros.iter().any(|o| o.slot as i64 == slot) {
+                    let name: String = m.get("name").and_then(|v| v.str()).unwrap_or("").trim()
+                        .chars().take(MACRO_NAME_MAX).collect();
+                    macros.push(Macro { slot: slot as u8, name, script });
+                }
+            }
+            macros.sort_by_key(|m| m.slot);
+        }
         let list = |key: &str| -> Vec<String> {
             match j.get("bind").and_then(|b| b.get(key)) {
                 Some(Json::Arr(items)) => items.iter().filter_map(|v| match v {
@@ -210,6 +305,7 @@ impl Profile {
             per_key,
             keys,
             notes,
+            macros,
             processes: list("process"),
             steam_ids: list("steam_app_id"),
         })
@@ -223,8 +319,39 @@ impl Profile {
             ("per_key", Json::Obj(self.per_key.iter().map(|(k, c)| (k.clone(), json::s(&color_hex(*c)))).collect())),
             ("keys", Json::Obj(self.keys.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
             ("notes", Json::Obj(self.notes.iter().map(|(k, t)| (k.clone(), json::s(t))).collect())),
+            ("macros", Json::Arr(self.macros.iter().map(|m| json::obj(vec![
+                ("slot", Json::Num(m.slot as f64)), ("name", json::s(&m.name)), ("script", json::s(&m.script)),
+            ])).collect())),
             ("bind", json::obj(vec![("process", strs(&self.processes)), ("steam_app_id", strs(&self.steam_ids))])),
         ])
+    }
+
+    pub fn macro_slot(&self, slot: u8) -> Option<&Macro> {
+        self.macros.iter().find(|m| m.slot == slot)
+    }
+
+    /// Set or clear (empty name and script) a macro slot.
+    pub fn set_macro(&mut self, slot: u8, name: &str, script: &str) {
+        self.macros.retain(|m| m.slot != slot);
+        let name: String = name.trim().chars().take(MACRO_NAME_MAX).collect();
+        if !name.is_empty() || !script.trim().is_empty() {
+            self.macros.push(Macro { slot, name, script: script.to_string() });
+            self.macros.sort_by_key(|m| m.slot);
+        }
+    }
+
+    /// Whether any key plays a macro (the helper must run for that).
+    pub fn uses_macros(&self) -> bool {
+        self.keys.iter().any(|(_, t)| t.starts_with("Macro "))
+    }
+
+    /// How a target shows in the window: "Macro 2" becomes "Macro 2: Build order" when named.
+    pub fn target_label(&self, target: &str) -> String {
+        let slot = target.strip_prefix("Macro ").and_then(|n| n.parse::<u8>().ok());
+        match slot.and_then(|s| self.macro_slot(s)).filter(|m| !m.name.is_empty()) {
+            Some(m) => format!("{}: {}", target, m.name),
+            None => target.to_string(),
+        }
     }
 
     pub fn note(&self, id: &str) -> Option<&str> {
@@ -275,20 +402,23 @@ pub struct Settings {
     pub active: String,
     pub idle: Idle,
     pub auto_switch: bool,
-    /// Show the helper's icon in the system tray (this alone keeps the helper running).
+    /// Show the helper's icon in the system tray.
     pub tray: bool,
+    /// Start the helper at login: it applies the profile at login and when the keyboard is
+    /// plugged in, and runs macros, game switching, idle dimming and the tray icon.
+    pub start_at_login: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true }
+        Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true }
     }
 }
 
 impl Store {
-    /// The background helper is needed for idle dimming, automatic game switching and the tray icon.
+    /// The background helper runs (and starts at login) unless it's switched off in Settings.
     pub fn wants_service(&self) -> bool {
-        self.settings.idle.enabled || self.settings.auto_switch || (self.settings.tray && cfg!(target_os = "linux"))
+        self.settings.start_at_login
     }
 }
 
@@ -319,6 +449,7 @@ impl Store {
             }
             settings.auto_switch = j.get("auto_switch").and_then(|v| v.boolean()).unwrap_or(false);
             settings.tray = j.get("tray").and_then(|v| v.boolean()).unwrap_or(true);
+            settings.start_at_login = j.get("start_at_login").and_then(|v| v.boolean()).unwrap_or(true);
         }
         let mut profiles = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("profiles")) {
@@ -405,6 +536,7 @@ impl Store {
                                     ("brightness", json::n(s.idle.brightness as i64))])),
             ("auto_switch", Json::Bool(s.auto_switch)),
             ("tray", Json::Bool(s.tray)),
+            ("start_at_login", Json::Bool(s.start_at_login)),
         ]);
         write_atomic(&dir.join("settings.json"), &settings.to_string())?;
         let mut keep = Vec::new();
@@ -501,10 +633,67 @@ mod migrate_tests {
         let new = root.join("kludgekit");
         assert_eq!(std::fs::read_to_string(new.join("profiles/game.json")).unwrap(), r#"{"name":"game"}"#);
         assert!(!new.join("device.lock").exists());
+        assert!(new.join("written-to-keyboard").exists()); // old users have written before
         assert!(old.join("settings.json").exists());
         std::fs::write(old.join("settings.json"), "changed").unwrap();
         super::migrate_old_config(); // second run: new folder exists, nothing copied again
         assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), r#"{"active":"game"}"#);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod macro_tests {
+    use super::*;
+
+    #[test]
+    fn macros_round_trip_and_keys_send_their_trigger() {
+        let mut p = Profile::new("game");
+        p.set_macro(2, "  Build order ", "keys 1 2 3\ntext gg");
+        p.set_macro(9, "out of range", "text x"); // ignored on load
+        p.keys.push(("Caps".into(), "Macro 2".into()));
+        let back = Profile::from_json(&p.to_json()).unwrap();
+        assert_eq!(back.macro_slot(2).unwrap().name, "Build order");
+        assert_eq!(back.macro_slot(2).unwrap().script, "keys 1 2 3\ntext gg");
+        assert!(back.macro_slot(9).is_none());
+        assert!(back.uses_macros());
+        assert_eq!(back.target_label("Macro 2"), "Macro 2: Build order");
+        let caps = protocol::key_by_id("Caps").unwrap().pos.unwrap();
+        assert_eq!(back.keymap(), vec![(caps, [2, 0, 0x6A, 0])]); // F15
+        let mut cleared = back.clone();
+        cleared.set_macro(2, "", "  ");
+        assert!(cleared.macros.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod color_map_tests {
+    use super::*;
+
+    #[test]
+    fn imports_hex_short_hex_rgb_and_labels_and_lists_unknown_keys() {
+        let (c, unknown) = parse_color_map(r##"{"Esc": "#FF0000", "q": "00ff88", "Space": [0, 128, 255],
+                                                "[": "#f80", "Nope": "#000000"}"##).unwrap();
+        assert_eq!(c, vec![("Esc".to_string(), [255, 0, 0]), ("Q".to_string(), [0, 255, 136]),
+                           ("Space".to_string(), [0, 128, 255]), ("LBracket".to_string(), [255, 136, 0])]);
+        assert_eq!(unknown, vec!["Nope".to_string()]);
+        assert!(parse_color_map(r#"{"Esc": "red"}"#).unwrap_err().contains("Esc"));
+        assert!(parse_color_map("[1,2]").is_err());
+        assert!(parse_color_map("{nope").unwrap_err().contains("JSON"));
+    }
+
+    #[test]
+    fn export_round_trips_and_accepts_a_whole_profile() {
+        let pk = vec![("Q".to_string(), [1, 2, 3]), ("Esc".to_string(), [255, 255, 255])];
+        let text = color_map_json(&pk);
+        assert!(text.starts_with("{\n  \"Esc\": \"#ffffff\""), "{}", text); // keyboard order
+        let (back, unknown) = parse_color_map(&text).unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(back.len(), 2);
+        let mut p = Profile::new("x");
+        p.per_key = pk;
+        let (from_profile, _) = parse_color_map(&p.to_json().to_string()).unwrap();
+        assert_eq!(from_profile.len(), 2);
+        assert_eq!(color_map_json(&[]), "{}");
     }
 }

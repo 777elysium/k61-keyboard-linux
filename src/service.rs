@@ -1,18 +1,23 @@
-//! The background helper ("kludgekit service"): automatic game profiles and idle dimming.
+//! The background helper ("kludgekit service"). Starts at login (unless switched off in Settings)
+//! and applies the active profile, then again whenever the keyboard is plugged in. Also runs
+//! software macros, automatic game profiles, idle dimming and the tray icon.
 //!
 //! Threads:
 //!   games  – polls /proc every 2 s and reports which game profile should be active
 //!   idle   – watches for typing and reports idle / active
+//!   macros – watches the keyboard's key reports for macro keys and types the macros (Linux)
 //!   tray   – the system tray icon (D-Bus); reports menu clicks
 //!   main   – owns every keyboard write; receives all reports over one channel
 //!
-//! It writes to the keyboard only when something changes (a game starts or stops, a break starts
-//! or ends), with a minimum gap between writes, because every write is stored in the keyboard.
+//! Besides login and plug-in, it writes to the keyboard only when something changes (a game
+//! starts or stops, a break starts or ends), with a minimum gap between writes, because every
+//! write is stored in the keyboard.
 
 use crate::device::Keyboard;
 use crate::games;
-use crate::store::{Profile, Store};
+use crate::store::{Macro, Profile, Store};
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -222,11 +227,21 @@ pub fn run() -> i32 {
     #[cfg(target_os = "linux")]
     let mut last_status: Option<TrayStatus> = None;
     std::thread::spawn(move || idle_thread(tx));
+    let macros: Arc<Mutex<Vec<Macro>>> = Arc::new(Mutex::new(Vec::new()));
+    #[cfg(not(windows))]
+    {
+        let macros = macros.clone();
+        std::thread::spawn(move || macro_thread(macros));
+    }
+    // Whether a writable keyboard was plugged in at the last look: when one appears (at login,
+    // or plugged in later), the whole profile is written once.
+    let mut present = false;
 
     let mut game: Option<String> = None;
     let mut idle = false;
-    // The keyboard shows the active profile (the app put it there). The helper only writes when
-    // its own reasons change: a game starting or stopping, or a break starting or ending.
+    // Between plug-ins the keyboard shows what was last written (by the app or here), so after the
+    // first write the helper only writes when its own reasons change: a game starting or stopping,
+    // or a break starting or ending.
     let mut shown = wanted(&Store::load(), &None, false);
     let mut reason: (Option<String>, bool) = (None, false); // (game profile, dimmed)
     let mut last_write = Instant::now() - Duration::from_secs(3600);
@@ -262,7 +277,28 @@ pub fn run() -> i32 {
             return 0; // turned off in the app
         }
         let w = wanted(&st, &game, idle);
+        if let Ok(mut m) = macros.lock() {
+            if *m != w.profile.macros {
+                *m = w.profile.macros.clone();
+            }
+        }
         let new_reason = (game.clone().filter(|g| st.has(g)), w.dimmed_to.is_some());
+        let now_present = !crate::device::find().is_empty();
+        if now_present && !present && crate::store::has_written() {
+            std::thread::sleep(Duration::from_millis(800)); // let a freshly plugged keyboard settle
+            // One attempt per plug-in: every write is stored in the keyboard, so no retry loop.
+            match apply(None, &w) {
+                Ok(()) => {
+                    last_write = Instant::now();
+                    shown = w;
+                    reason = new_reason;
+                }
+                Err(e) => eprintln!("applying the profile failed: {}", e),
+            }
+            present = true;
+            continue;
+        }
+        present = now_present;
         #[cfg(target_os = "linux")]
         {
             let l = &w.profile.light;
@@ -296,6 +332,81 @@ pub fn run() -> i32 {
             reason = new_reason;
         }
     }
+}
+
+// ---------------------------------------------------------------- macros
+
+/// Watches the keyboard's key reports for macro keys (see macros.rs) and types the active
+/// profile's macro for that slot. One macro plays at a time; presses during playback are ignored.
+#[cfg(not(windows))]
+fn macro_thread(current: Arc<Mutex<Vec<Macro>>>) {
+    use crate::macros::TriggerWatch;
+    use crate::uinput::VirtualKeyboard;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard: Arc<Mutex<Option<VirtualKeyboard>>> = Arc::new(Mutex::new(None));
+    let playing = Arc::new(AtomicBool::new(false));
+    let mut files: Vec<(std::fs::File, TriggerWatch)> = Vec::new();
+    let mut scanned = Instant::now() - Duration::from_secs(60);
+    let mut buf = [0u8; 64];
+    loop {
+        if (files.is_empty() && scanned.elapsed() > Duration::from_secs(3)) || scanned.elapsed() > Duration::from_secs(30) {
+            files = crate::device::find().into_iter().filter_map(|i| {
+                std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */).open(&i.node).ok()
+            }).map(|f| (f, TriggerWatch::default())).collect();
+            scanned = Instant::now();
+        }
+        let mut gone = false;
+        for (f, watch) in files.iter_mut() {
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for slot in watch.feed(&buf[..n]) {
+                            let script = current.lock().ok()
+                                .and_then(|m| m.iter().find(|m| m.slot == slot).map(|m| m.script.clone()));
+                            let Some(script) = script else { continue };
+                            if playing.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
+                            let (keyboard, playing) = (keyboard.clone(), playing.clone());
+                            std::thread::spawn(move || {
+                                if let Err(e) = play(&keyboard, &script) {
+                                    eprintln!("macro {}: {}", slot, e);
+                                }
+                                playing.store(false, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        gone = true; // unplugged
+                        break;
+                    }
+                }
+            }
+        }
+        if gone {
+            files.clear();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(windows))]
+fn play(keyboard: &Mutex<Option<crate::uinput::VirtualKeyboard>>, script: &str) -> Result<(), String> {
+    let steps = crate::macros::parse(script)?;
+    let mut k = keyboard.lock().map_err(|_| "virtual keyboard unavailable".to_string())?;
+    if k.is_none() {
+        *k = Some(crate::uinput::VirtualKeyboard::new()?);
+    }
+    let r = k.as_mut().map(|k| k.play(&crate::macros::actions(&steps))).unwrap_or(Ok(()));
+    if r.is_err() {
+        *k = None; // make a fresh one next time
+    }
+    r
 }
 
 // ---------------------------------------------------------------- typing activity

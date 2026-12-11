@@ -178,8 +178,22 @@ pub fn targets() -> Vec<(String, &'static str, [u8; 4])> {
     t
 }
 
+/// "Macro 1"–"Macro 7": the key sends a spare function key that the helper turns into a macro
+/// (see macros.rs). Kept apart from `targets()` so the plain key targets stay exactly as they were.
+pub fn macro_targets() -> Vec<(String, &'static str, [u8; 4])> {
+    (1..=crate::macros::SLOTS).map(|s| {
+        (format!("Macro {}", s), "Macros", [2, 0, crate::macros::TRIGGERS[s as usize - 1], 0])
+    }).collect()
+}
+
+pub fn all_targets() -> Vec<(String, &'static str, [u8; 4])> {
+    let mut t = targets();
+    t.extend(macro_targets());
+    t
+}
+
 pub fn target_record(name: &str) -> Option<[u8; 4]> {
-    targets().into_iter().find(|t| t.0 == name).map(|t| t.2)
+    all_targets().into_iter().find(|t| t.0 == name).map(|t| t.2)
 }
 
 /// 640 bytes. `mapping` = (key-mapping position, 4-byte record). Keys not listed work normally.
@@ -221,6 +235,9 @@ impl Keyboard {
                 "The keyboard didn't respond (replies: {}). Run 'kludgekit debug' and share the output.",
                 hex(&status)
             ));
+        }
+        if !self.is_dry_run() {
+            crate::store::mark_written();
         }
         Ok(status)
     }

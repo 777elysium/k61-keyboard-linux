@@ -6,7 +6,8 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense, S
 use kludgekit::device::Status;
 use kludgekit::protocol::{self, Key, MODES};
 use kludgekit::presets::{self, Highlights, Orientation, Rgb};
-use kludgekit::store::{Profile, Store, NOTE_MAX};
+use kludgekit::store::{self as kstore, Profile, Store, MACRO_NAME_MAX, NOTE_MAX};
+use kludgekit::macros;
 use kludgekit::worker::{self, Cmd, Event, Worker};
 use kludgekit::layer::{self, TopRow};
 use kludgekit::{games, service};
@@ -23,8 +24,16 @@ enum Tab {
     Lighting,
     PerKey,
     Keys,
+    Macros,
     Game,
     Settings,
+}
+
+/// Recording a macro in the window: which slot, and when the last step was added.
+struct Recording {
+    slot: u8,
+    last: std::time::Instant,
+    pauses: bool,
 }
 
 enum Dialog {
@@ -48,8 +57,14 @@ struct App {
     busy: bool,
     dialog: Dialog,
     paint: [u8; 3],
+    paint_hex: String,
+    map_text: String,
+    map_clear_others: bool,
     remap_key: Option<&'static str>,
     note_text: String,
+    macro_slot: u8,
+    recording: Option<Recording>,
+    record_pauses: bool,
     proc_text: String,
     steam_text: String,
     bind_for: usize,
@@ -92,9 +107,8 @@ impl App {
         layer::watch(layer_tx, move || repaint_layer.request_repaint());
         let store = Store::load();
         let sel = store.profiles.iter().position(|p| p.name == store.settings.active).unwrap_or(0);
-        if store.wants_service() {
-            service::spawn();
-        }
+        // Starts the helper and adds it to the session's autostart (or removes it), per Settings.
+        service::sync_with_settings(&store);
         let mut app = App {
             worker,
             games_rx,
@@ -109,8 +123,14 @@ impl App {
             busy: false,
             dialog: Dialog::None,
             paint: [255, 60, 60],
+            paint_hex: kstore::color_hex([255, 60, 60]),
+            map_text: String::new(),
+            map_clear_others: false,
             remap_key: None,
             note_text: String::new(),
+            macro_slot: 1,
+            recording: None,
+            record_pauses: false,
             proc_text: String::new(),
             steam_text: String::new(),
             bind_for: usize::MAX,
@@ -516,7 +536,23 @@ impl App {
     fn per_key_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Paint colour");
-            ui.color_edit_button_srgb(&mut self.paint);
+            if ui.color_edit_button_srgb(&mut self.paint).changed() {
+                self.paint_hex = kstore::color_hex(self.paint);
+            }
+            let hex = ui.add(egui::TextEdit::singleline(&mut self.paint_hex).desired_width(76.0)
+                .font(egui::TextStyle::Monospace).hint_text("#rrggbb"))
+                .on_hover_text("Type or paste an exact colour: #ff8800, ff8800 or #f80");
+            let parsed = kstore::parse_color(&self.paint_hex);
+            if hex.changed() {
+                if let Some(c) = parsed {
+                    self.paint = c;
+                }
+            }
+            if hex.lost_focus() {
+                self.paint_hex = kstore::color_hex(self.paint); // tidy up, or undo a typo
+            } else if parsed.is_none() && !self.paint_hex.trim().is_empty() {
+                ui.label(RichText::new("not a colour").small().color(WARN));
+            }
             ui.add_space(12.0);
             ui.label(RichText::new("Click a key to paint it, right-click to make it black.").color(Color32::GRAY));
         });
@@ -551,6 +587,8 @@ impl App {
                 self.save();
             }
         });
+        ui.add_space(8.0);
+        self.color_map_panel(ui);
         ui.add_space(12.0);
         if let Some(pk) = self.preset_panel(ui) {
             self.store.profiles[sel].per_key = pk;
@@ -699,17 +737,19 @@ impl App {
             let mut choice = now.clone().unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label(format!("{} does:", label));
+                let profile = &self.store.profiles[sel];
                 egui::ComboBox::new("target", "").width(220.0)
-                    .selected_text(if choice.is_empty() { "Normal (default)".to_string() } else { choice.clone() })
+                    .selected_text(if choice.is_empty() { "Normal (default)".to_string() } else { profile.target_label(&choice) })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut choice, String::new(), "Normal (default)");
                         let mut group = "";
-                        for (name, g, _) in protocol::targets() {
+                        for (name, g, _) in protocol::all_targets() {
                             if g != group {
                                 ui.label(RichText::new(g).small().color(Color32::GRAY));
                                 group = g;
                             }
-                            ui.selectable_value(&mut choice, name.clone(), name);
+                            let shown = profile.target_label(&name);
+                            ui.selectable_value(&mut choice, name.clone(), shown);
                         }
                     });
             });
@@ -805,7 +845,234 @@ impl App {
         };
     }
 
+
+    /// Paste or copy exact per-key colours as JSON: {"Esc": "#ff0000", "Q": "#00ff88"}.
+    fn color_map_panel(&mut self, ui: &mut egui::Ui) {
+        let sel = self.sel;
+        egui::CollapsingHeader::new("Exact colours: paste or copy a colour map (JSON)").id_salt("colour-map").show(ui, |ui| {
+            ui.label(RichText::new("Key names or keycap labels with hex colours, e.g. {\"Esc\": \"#ff0000\", \"Q\": \"#00ff88\", \"Space\": [0, 128, 255]}. \
+                                    A whole profile file works too.").small().color(Color32::GRAY));
+            ui.add(egui::TextEdit::multiline(&mut self.map_text).font(egui::TextStyle::Monospace)
+                .desired_rows(5).desired_width(f32::INFINITY).hint_text("{\"Esc\": \"#ff0000\"}"));
+            ui.horizontal(|ui| {
+                let import = ui.add_enabled(!self.map_text.trim().is_empty(), egui::Button::new("Import into preview"));
+                ui.checkbox(&mut self.map_clear_others, "Clear keys not in the map");
+                if ui.button("Copy current colours").on_hover_text("Fills the box and copies it to the clipboard").clicked() {
+                    self.map_text = kstore::color_map_json(&self.store.profiles[sel].per_key);
+                    ui.ctx().copy_text(self.map_text.clone());
+                    self.say("Colour map copied to the clipboard.", false);
+                }
+                if import.clicked() {
+                    match kstore::parse_color_map(&self.map_text) {
+                        Ok((colours, unknown)) => {
+                            let pk = &mut self.store.profiles[sel].per_key;
+                            if self.map_clear_others {
+                                pk.clear();
+                            }
+                            for (id, c) in &colours {
+                                pk.retain(|(k, _)| k != id);
+                                pk.push((id.clone(), *c));
+                            }
+                            self.save();
+                            let mut msg = format!("Imported {} key colour{} into the preview. Press \u{201c}Apply per-key colours\u{201d} to send them.",
+                                                  colours.len(), if colours.len() == 1 { "" } else { "s" });
+                            if !unknown.is_empty() {
+                                msg = format!("{} Not on this keyboard: {}.", msg, unknown.join(", "));
+                            }
+                            self.say(msg, !unknown.is_empty() && colours.is_empty());
+                        }
+                        Err(e) => self.say(e, true),
+                    }
+                }
+            });
+        });
+    }
+
+    fn macros_tab(&mut self, ui: &mut egui::Ui) {
+        let sel = self.sel;
+        ui.label(RichText::new("Macros type text and key combinations for you. Give a key \u{201c}Macro 1\u{201d}\u{2013}\u{201c}Macro 7\u{201d} on the Keys tab, \
+                                then press Apply keys. KludgeKit types them on this computer, so they work while its helper runs.")
+            .color(Color32::GRAY));
+        ui.add_space(6.0);
+        if !self.store.settings.start_at_login {
+            ui.colored_label(WARN, "The helper is switched off (Settings \u{2192} Start with the computer), so macro keys do nothing.");
+        }
+        if let Err(e) = kludgekit::perm::uinput_access() {
+            ui.horizontal(|ui| {
+                ui.colored_label(WARN, e);
+                if cfg!(target_os = "linux") && ui.add_enabled(!self.busy, egui::Button::new("Allow access")).clicked() {
+                    self.send(Cmd::Grant, "Waiting for your password\u{2026}");
+                }
+            });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for slot in 1..=macros::SLOTS {
+                let m = self.store.profiles[sel].macro_slot(slot);
+                let label = match m.filter(|m| !m.name.is_empty()) {
+                    Some(m) => format!("{}: {}", slot, m.name),
+                    None if m.is_some() => format!("Macro {}", slot),
+                    None => format!("{} (empty)", slot),
+                };
+                if ui.selectable_label(self.macro_slot == slot, label).clicked() && self.recording.is_none() {
+                    self.macro_slot = slot;
+                }
+            }
+        });
+        ui.separator();
+        let slot = self.macro_slot;
+        let (mut name, mut script) = self.store.profiles[sel].macro_slot(slot)
+            .map(|m| (m.name.clone(), m.script.clone())).unwrap_or_default();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("Macro {} name", slot));
+            changed |= ui.add(egui::TextEdit::singleline(&mut name).char_limit(MACRO_NAME_MAX)
+                .hint_text("e.g. Build order").desired_width(220.0)).changed();
+        });
+        ui.add_space(4.0);
+        changed |= ui.add(egui::TextEdit::multiline(&mut script).font(egui::TextStyle::Monospace).desired_rows(7)
+            .desired_width(f32::INFINITY).interactive(self.recording.is_none())
+            .hint_text("text gg wp\nkeys ctrl+shift+t\nwait 200\nkeys enter")).changed();
+        if changed {
+            self.store.profiles[sel].set_macro(slot, &name, &script);
+            self.save();
+        }
+        match macros::parse(&script) {
+            Ok(steps) if steps.is_empty() => {}
+            Ok(_) => { ui.label(RichText::new(format!("\u{2713} {}", macros::summary(&script))).small().color(Color32::from_rgb(74, 222, 128))); }
+            Err(e) => { ui.colored_label(WARN, e); }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if let Some(rec_slot) = self.recording.as_ref().map(|r| r.slot) {
+                if ui.add(egui::Button::new(RichText::new("\u{23f9} Stop recording").strong()).fill(Color32::from_rgb(190, 50, 50))).clicked() {
+                    self.recording = None;
+                }
+                ui.label(RichText::new(format!("Recording into macro {}: type here; keys and text are added as steps.", rec_slot)).color(WARN));
+            } else {
+                if ui.button("\u{23fa} Record").on_hover_text("Adds what you type in this window to the end of the macro").clicked() {
+                    ui.ctx().memory_mut(|m| m.stop_text_input());
+                    self.recording = Some(Recording { slot, last: std::time::Instant::now(), pauses: self.record_pauses });
+                }
+                ui.checkbox(&mut self.record_pauses, "Record pauses");
+                if ui.button("Clear").clicked() {
+                    self.store.profiles[sel].set_macro(slot, &name, "");
+                    self.save();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let target = format!("Macro {}", slot);
+        let on_keys: Vec<&str> = self.store.profiles[sel].keys.iter().filter(|(_, t)| *t == target)
+            .filter_map(|(id, _)| protocol::key_by_id(id).map(|k| k.label)).collect();
+        if on_keys.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Not on a key yet. On the Keys tab, pick a key and choose \u{201c}{}\u{201d}.", target)).color(Color32::GRAY));
+                if ui.small_button("Go to Keys").clicked() {
+                    self.tab = Tab::Keys;
+                }
+            });
+        } else {
+            ui.label(format!("Played by: {} (the key sends {}).", on_keys.join(", "), macros::trigger_name(slot)));
+        }
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("Script help").id_salt("macro-help").show(ui, |ui| {
+            ui.label(RichText::new("text Hello there!   types the text (US keyboard layout)\n\
+                                    keys ctrl+shift+t   key combinations; several may follow on one line\n\
+                                    wait 250            pause in milliseconds (up to 10000)\n\
+                                    # comment           ignored\n\n\
+                                    Key names: a\u{2013}z, 0\u{2013}9, f1\u{2013}f24, enter, esc, tab, space, backspace, delete, insert, home, end,\n\
+                                    pageup, pagedown, up, down, left, right, menu, printscreen, volumeup, volumedown, mute, playpause.\n\
+                                    Modifiers: ctrl, shift, alt, super.\n\n\
+                                    From a script or desktop shortcut: kludgekit macro play 1").monospace().small());
+        });
+    }
+
+    /// Turn key events into macro steps while recording.
+    fn record(&mut self, events: &[egui::Event]) {
+        let Some(rec) = &mut self.recording else { return };
+        let mut lines: Vec<String> = Vec::new();
+        let gap = |rec: &mut Recording, lines: &mut Vec<String>| {
+            let ms = rec.last.elapsed().as_millis() as u32;
+            if rec.pauses && ms >= 300 {
+                lines.push(format!("wait {}", (ms.min(10_000) / 50) * 50));
+            }
+            rec.last = std::time::Instant::now();
+        };
+        for e in events {
+            match e {
+                egui::Event::Text(t) => {
+                    let t: String = t.chars().filter(|c| macros::char_key(*c).is_some()).collect();
+                    if !t.is_empty() {
+                        gap(rec, &mut lines);
+                        lines.push(format!("text {}", t));
+                    }
+                }
+                egui::Event::Copy => { gap(rec, &mut lines); lines.push("keys ctrl+c".into()); }
+                egui::Event::Cut => { gap(rec, &mut lines); lines.push("keys ctrl+x".into()); }
+                egui::Event::Paste(_) => { gap(rec, &mut lines); lines.push("keys ctrl+v".into()); }
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    let Some(name) = macros::script_key_name(key.name()) else { continue };
+                    let with_mods = modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
+                    let makes_text = name.len() == 1 || name == "space";
+                    if makes_text && !with_mods {
+                        continue; // arrives as a Text event
+                    }
+                    let mut combo = String::new();
+                    for (on, m) in [(modifiers.ctrl, "ctrl"), (modifiers.shift, "shift"), (modifiers.alt, "alt"), (modifiers.mac_cmd, "super")] {
+                        if on {
+                            combo.push_str(m);
+                            combo.push('+');
+                        }
+                    }
+                    combo.push_str(&name);
+                    gap(rec, &mut lines);
+                    lines.push(format!("keys {}", combo));
+                }
+                _ => {}
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let slot = rec.slot;
+        let sel = self.sel;
+        let (name, mut script) = self.store.profiles[sel].macro_slot(slot)
+            .map(|m| (m.name.clone(), m.script.clone())).unwrap_or_default();
+        for l in lines {
+            // Merge runs of typed characters into one text step.
+            let last = script.lines().last().unwrap_or("").to_string();
+            if let (Some(prev), Some(add)) = (last.strip_prefix("text "), l.strip_prefix("text ")) {
+                let cut = script.len() - last.len();
+                script.truncate(cut);
+                script.push_str(&format!("text {}{}", prev, add));
+            } else {
+                if !script.is_empty() && !script.ends_with('\n') {
+                    script.push('\n');
+                }
+                script.push_str(&l);
+            }
+        }
+        self.store.profiles[sel].set_macro(slot, &name, &script);
+        self.save();
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Start with the computer").strong());
+        ui.add_space(4.0);
+        let mut start = self.store.settings.start_at_login;
+        if ui.checkbox(&mut start, "Run the KludgeKit helper when I log in")
+            .on_hover_text("Applies your profile when you log in and whenever the keyboard is plugged in. \
+                            Macros, game profiles, idle dimming and the tray icon need it.")
+            .changed()
+        {
+            self.store.settings.start_at_login = start;
+            self.save();
+            service::sync_with_settings(&self.store);
+        }
+        ui.label(RichText::new("Applies your profile at login and when the keyboard is plugged in; needed for macros, game profiles, dimming and the tray icon.")
+            .small().color(Color32::GRAY));
+        ui.add_space(16.0);
         ui.label(RichText::new("Dim when I stop typing").strong());
         ui.add_space(4.0);
         let mut idle = self.store.settings.idle.clone();
@@ -850,6 +1117,10 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        if self.recording.is_some() {
+            let events = ui.ctx().input(|i| i.events.clone());
+            self.record(&events);
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
@@ -873,7 +1144,7 @@ impl eframe::App for App {
                 ui.label(RichText::new(&self.store.profiles[self.sel].name).heading());
                 ui.add_space(16.0);
                 for (tab, label) in [(Tab::Lighting, "Lighting"), (Tab::PerKey, "Per-key colours"), (Tab::Keys, "Keys"),
-                                     (Tab::Game, "Game"), (Tab::Settings, "Settings")] {
+                                     (Tab::Macros, "Macros"), (Tab::Game, "Game"), (Tab::Settings, "Settings")] {
                     ui.selectable_value(&mut self.tab, tab, label);
                 }
             });
@@ -883,6 +1154,7 @@ impl eframe::App for App {
                 Tab::Lighting => self.lighting_tab(ui),
                 Tab::PerKey => self.per_key_tab(ui),
                 Tab::Keys => self.keys_tab(ui),
+                Tab::Macros => self.macros_tab(ui),
                 Tab::Game => self.game_tab(ui),
                 Tab::Settings => self.settings_tab(ui),
             });

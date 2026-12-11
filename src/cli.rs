@@ -4,21 +4,31 @@ use crate::device::{self, Keyboard};
 use crate::protocol::{self, MODES};
 use crate::store::{self, Store};
 
-pub const HELP: &str = "KludgeKit - settings for Royal Kludge (RK) keyboards. Supported: RK61 hot-swap RGB (0c45:8016)
+pub const HELP: &str = "KludgeKit - lighting, keys, macros and profiles for Royal Kludge (RK) keyboards.
+Fully supported: RK61 hot-swap RGB (Sonix, 0c45:8016). Other RK models are detected (see 'report').
 
 Usage:
-  kludgekit                             open the app window
-  kludgekit     set [--mode NAME] [--color RRGGBB] [--brightness 0-15] [--speed 0-15] [--direction 1-4]
-  kludgekit     off                     lights off
-  kludgekit     keys caps=esc ...       remap keys in the active profile ('disabled' turns a key off)
-  kludgekit     keys reset              every key back to normal
-  kludgekit     profile list | use NAME
-  kludgekit     games                   show which game profile would be active right now
-  kludgekit     modes                   list lighting effects
-  kludgekit     info | debug            show the detected keyboard
-  kludgekit     report                  details of every RK keyboard, to paste into a bug report (read-only)
-  kludgekit     layouts                 list keyboard models and where to add layout files
-  kludgekit     service                 background helper (game profiles, idle dimming)
+  kludgekit                          open the app window
+  kludgekit set [--mode NAME] [--color RRGGBB] [--brightness 0-15] [--speed 0-15] [--direction 1-4]
+  kludgekit off                      lights off
+  kludgekit modes                    list lighting effects
+  kludgekit colors export            the active profile's per-key colours as JSON
+  kludgekit colors import FILE|-     paste colours in: {\"Esc\": \"#ff0000\", ...}
+                                     [--replace] clear other keys  [--apply] send to the keyboard
+  kludgekit keys caps=esc ...        remap keys in the active profile ('disabled' turns a key off,
+                                     'macro1'..'macro7' plays a macro)
+  kludgekit keys reset               every key back to normal (also clears key notes)
+  kludgekit macro list               macros in the active profile
+  kludgekit macro show N             print macro N's script
+  kludgekit macro set N [--name NAME] [--file FILE]   script from FILE or standard input
+  kludgekit macro clear N
+  kludgekit macro play N [--delay SECONDS]   type macro N now (for desktop shortcuts and testing)
+  kludgekit profile list | use NAME
+  kludgekit games                    show which game profile would be active right now
+  kludgekit info | debug             show the detected keyboard
+  kludgekit report                   details of every RK keyboard, for bug reports (read-only)
+  kludgekit layouts                  keyboard models and where to add layout files
+  kludgekit service                  the background helper (started at login by the app)
 Options: --dry-run (print packets, send nothing)";
 
 fn key_id(name: &str) -> Option<&'static str> {
@@ -45,7 +55,7 @@ fn key_id(name: &str) -> Option<&'static str> {
 
 fn target_name(name: &str) -> Option<String> {
     let want = name.to_lowercase().replace(' ', "");
-    protocol::targets().into_iter().map(|t| t.0).find(|t| t.to_lowercase().replace(' ', "") == want)
+    protocol::all_targets().into_iter().map(|t| t.0).find(|t| t.to_lowercase().replace(' ', "") == want)
 }
 
 pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, dry: bool) -> i32 {
@@ -190,7 +200,8 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             let mut st = Store::load();
             let active = st.settings.active.clone();
             let mut keys = st.active().keys.clone();
-            if words.get(1).map(|s| s.as_str()) == Some("reset") {
+            let reset = words.get(1).map(|s| s.as_str()) == Some("reset");
+            if reset {
                 keys.clear();
             } else {
                 if words.len() < 2 {
@@ -206,7 +217,11 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 }
             }
             let p = st.profiles.iter_mut().find(|p| p.name == active).unwrap();
-            p.keys = keys;
+            if reset {
+                p.reset_keys();
+            } else {
+                p.keys = keys;
+            }
             let p = p.clone();
             if let Err(e) = open().and_then(|kb| kb.set_keymap(&p.keymap())) {
                 return fail(e);
@@ -215,12 +230,17 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             println!("{}", if dry { "Dry run, nothing sent." } else { "Done." });
             0
         }
+        "macro" | "macros" => macro_cmd(words, flags),
+        "colors" | "colours" => colors_cmd(words, flags, dry),
         other => {
             eprintln!("Unknown command '{}'.\n\n{}", other, HELP);
             2
         }
     }
 }
+
+/// Flags that take no value.
+const BOOL_FLAGS: [&str; 2] = ["replace", "apply"];
 
 /// Split arguments into words and --flags.
 pub fn parse_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<String, String>, bool) {
@@ -233,6 +253,8 @@ pub fn parse_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<St
         if a == "--dry-run" {
         } else if a == "--help" || a == "-h" {
             words.insert(0, "help".into());
+        } else if let Some(k) = a.strip_prefix("--").filter(|k| BOOL_FLAGS.contains(k)) {
+            flags.insert(k.to_string(), "1".into());
         } else if let Some(k) = a.strip_prefix("--") {
             if let Some((k, v)) = k.split_once('=') {
                 flags.insert(k.to_string(), v.to_string());
@@ -246,4 +268,156 @@ pub fn parse_args(args: &[String]) -> (Vec<String>, std::collections::HashMap<St
         i += 1;
     }
     (words, flags, dry)
+}
+
+fn read_input(path: Option<&String>) -> Result<String, String> {
+    match path.map(|s| s.as_str()) {
+        None | Some("-") => {
+            let mut t = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map_err(|e| e.to_string())?;
+            Ok(t)
+        }
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {}", p, e)),
+    }
+}
+
+fn macro_cmd(words: &[String], flags: &std::collections::HashMap<String, String>) -> i32 {
+    let fail = |m: String| {
+        eprintln!("Error: {}", m);
+        1
+    };
+    let mut st = Store::load();
+    let active = st.settings.active.clone();
+    let slot = || -> Result<u8, String> {
+        words.get(2).and_then(|n| n.trim_start_matches("macro").parse::<u8>().ok())
+            .filter(|n| (1..=crate::macros::SLOTS).contains(n))
+            .ok_or_else(|| format!("give a macro number from 1 to {}", crate::macros::SLOTS))
+    };
+    match words.get(1).map(|s| s.as_str()).unwrap_or("list") {
+        "list" => {
+            let p = st.active();
+            for n in 1..=crate::macros::SLOTS {
+                let keys: Vec<&str> = p.keys.iter().filter(|(_, t)| *t == format!("Macro {}", n)).map(|(k, _)| k.as_str()).collect();
+                match p.macro_slot(n) {
+                    Some(m) => println!("{}  {:<20} {}{}", n, if m.name.is_empty() { "(no name)" } else { &m.name },
+                                        crate::macros::summary(&m.script),
+                                        if keys.is_empty() { String::new() } else { format!("  [key: {}]", keys.join(", ")) }),
+                    None => println!("{}  (empty)", n),
+                }
+            }
+            0
+        }
+        "show" => match slot() {
+            Ok(n) => {
+                print!("{}", st.active().macro_slot(n).map(|m| m.script.clone()).unwrap_or_default());
+                0
+            }
+            Err(e) => fail(e),
+        },
+        "set" | "clear" => {
+            let n = match slot() {
+                Ok(n) => n,
+                Err(e) => return fail(e),
+            };
+            let clear = words[1] == "clear";
+            let script = if clear { String::new() } else {
+                match read_input(flags.get("file")) {
+                    Ok(t) => t,
+                    Err(e) => return fail(e),
+                }
+            };
+            if let Err(e) = crate::macros::parse(&script) {
+                return fail(e);
+            }
+            let p = st.profiles.iter_mut().find(|p| p.name == active).unwrap();
+            let name = if clear { String::new() } else {
+                flags.get("name").cloned().or_else(|| p.macro_slot(n).map(|m| m.name.clone())).unwrap_or_default()
+            };
+            p.set_macro(n, &name, &script);
+            if let Err(e) = st.save() {
+                return fail(e);
+            }
+            println!("Macro {} {}.", n, if clear { "cleared" } else { "saved" });
+            0
+        }
+        "play" => {
+            let n = match slot() {
+                Ok(n) => n,
+                Err(e) => return fail(e),
+            };
+            let Some(m) = st.active().macro_slot(n).cloned() else { return fail(format!("macro {} is empty", n)) };
+            if let Some(d) = flags.get("delay").and_then(|d| d.parse::<f32>().ok()) {
+                std::thread::sleep(std::time::Duration::from_secs_f32(d.clamp(0.0, 30.0)));
+            }
+            match crate::uinput::play_script(&m.script) {
+                Ok(()) => 0,
+                Err(e) => fail(e),
+            }
+        }
+        other => fail(format!("unknown macro command '{}' (list, show, set, clear, play)", other)),
+    }
+}
+
+fn colors_cmd(words: &[String], flags: &std::collections::HashMap<String, String>, dry: bool) -> i32 {
+    let fail = |m: String| {
+        eprintln!("Error: {}", m);
+        1
+    };
+    let mut st = Store::load();
+    let active = st.settings.active.clone();
+    match words.get(1).map(|s| s.as_str()).unwrap_or("export") {
+        "export" => {
+            println!("{}", store::color_map_json(&st.active().per_key));
+            0
+        }
+        "import" => {
+            let text = match read_input(words.get(2)) {
+                Ok(t) => t,
+                Err(e) => return fail(e),
+            };
+            let (colours, unknown) = match store::parse_color_map(&text) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            for u in &unknown {
+                eprintln!("Not on this keyboard, skipped: {}", u);
+            }
+            let p = st.profiles.iter_mut().find(|p| p.name == active).unwrap();
+            if flags.contains_key("replace") {
+                p.per_key.clear();
+            }
+            for (id, c) in &colours {
+                p.per_key.retain(|(k, _)| k != id);
+                p.per_key.push((id.clone(), *c));
+            }
+            if flags.contains_key("apply") {
+                p.light.mode = "custom".into();
+                let p = p.clone();
+                if let Err(e) = Keyboard::open(None, dry, false).and_then(|kb| kb.set_lighting(&p.light.to_light(), &p.per_key_leds())) {
+                    return fail(e);
+                }
+            }
+            if let Err(e) = st.save() {
+                return fail(e);
+            }
+            println!("Imported {} key colour{} into \"{}\"{}.", colours.len(), if colours.len() == 1 { "" } else { "s" }, active,
+                     if flags.contains_key("apply") { " and sent them to the keyboard" } else { " (add --apply to send them)" });
+            0
+        }
+        other => fail(format!("unknown colors command '{}' (export, import)", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn boolean_flags_take_no_value() {
+        let args: Vec<String> = ["colors", "import", "map.json", "--apply", "--name", "x"].iter().map(|s| s.to_string()).collect();
+        let (words, flags, _) = super::parse_args(&args);
+        assert_eq!(words, vec!["colors", "import", "map.json"]);
+        assert_eq!(flags.get("apply").map(|s| s.as_str()), Some("1"));
+        assert_eq!(flags.get("name").map(|s| s.as_str()), Some("x"));
+        let args: Vec<String> = ["colors", "import", "--replace", "map.json"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::parse_args(&args).0, vec!["colors", "import", "map.json"]);
+    }
 }
