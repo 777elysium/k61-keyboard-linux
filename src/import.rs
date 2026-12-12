@@ -393,7 +393,8 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                         p.per_key.push((k.id.to_string(), c));
                     }
                     if filled > 0 && crate::store::uses_per_key(&p.light.mode) {
-                        notes.push(format!("{} key{} not listed got the base colour {}.", filled, if filled == 1 { "" } else { "s" },
+                        notes.push(format!("{} key{} without a base colour of {} got lighting.base_color {}.", filled,
+                                           if filled == 1 { "" } else { "s" }, if filled == 1 { "its own" } else { "their own" },
                                            store::color_hex(b).to_uppercase()));
                     }
                 } else {
@@ -518,7 +519,7 @@ mod tests {
         assert!(p.reactive.enabled && p.reactive.style == crate::reactive::Style::Ripple);
         assert_eq!((p.reactive.color, p.reactive.fade_ms), ([0x39, 0xff, 0x14], 550));
         assert_eq!(p.windows, vec![WindowRule { class: "PrimeRecomp".into(), title_contains: "Metroid Prime".into() }]);
-        assert!(i.notes.iter().any(|n| n.contains("59 keys")));
+        assert!(i.notes.iter().any(|n| n.contains("59 keys without a base colour")), "{:?}", i.notes);
         // and it survives saving: the stored colours are lower-case hex
         let back = Profile::from_json(&p.to_json()).unwrap();
         assert_eq!(&back, p);

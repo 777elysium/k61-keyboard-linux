@@ -18,7 +18,8 @@ Usage:
   kludgekit keys caps=esc ...        remap keys in the active profile ('disabled' turns a key off,
                                      'macro1'..'macro7' plays a macro)
   kludgekit keys reset               every key back to normal (also clears key notes)
-  kludgekit reactive on|off [--color RRGGBB] [--fade MS] [--style STYLE] [--decay MS] [--cooldown SECONDS]
+  kludgekit version                  the version and the git commit it was built from
+  kludgekit reactive [on|off] [--color RRGGBB] [--fade MS] [--style STYLE] [--decay MS] [--cooldown SECONDS]
                                      STYLE: flash ripple crosshair heatmap sparkle latch cooldown
                                      flash pressed keys (active profile)
   kludgekit macro list               macros in the active profile
@@ -358,6 +359,10 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             }
         }
         "colors" | "colours" => colors_cmd(words, flags, dry),
+        "version" | "--version" | "-V" => {
+            println!("KludgeKit {} (commit {})", env!("CARGO_PKG_VERSION"), env!("KLUDGEKIT_COMMIT"));
+            0
+        }
         "net-test" => {
             let st = Store::load();
             let e131 = flags.contains_key("e131");

@@ -437,7 +437,7 @@ pub fn run() -> i32 {
     };
     {
         let st = Store::load();
-        eprintln!("KludgeKit helper started ({}). Active profile \"{}\"; automatic switching {}.", build_id(),
+        eprintln!("KludgeKit helper started (commit {}; {}). Active profile \"{}\"; automatic switching {}.", env!("KLUDGEKIT_COMMIT"), build_id(),
                   st.settings.active,
                   if !st.settings.auto_switch { "off" } else if st.settings.switch_on_focus { "by focused window" } else { "by running games" });
     }
@@ -532,7 +532,7 @@ pub fn run() -> i32 {
                 tell_window("quit"); // Quit in the tray closes all of KludgeKit, the window too
             }
             crate::shutdown::stop_and_wait(Duration::from_secs(2));
-            eprintln!("helper: stopped");
+            eprintln!("helper: stopped (exit code 0)");
             return 0;
         }
         if todo.open {
@@ -703,6 +703,19 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
 /// Flash pressed keys (see reactive.rs). Reads the same key reports as macros, and sends frames
 /// only while something glows, plus one to restore the profile's colours.
 #[cfg(not(windows))]
+/// The computer's Caps Lock state, from the keyboard LEDs the kernel exposes (any keyboard's), or
+/// None if there are none to read.
+fn caps_lock_on() -> Option<bool> {
+    let mut found = None;
+    for e in std::fs::read_dir("/sys/class/leds").ok()?.flatten() {
+        if e.file_name().to_string_lossy().ends_with("::capslock") {
+            let on = std::fs::read_to_string(e.path().join("brightness")).ok()?.trim() != "0";
+            found = Some(found.unwrap_or(false) || on);
+        }
+    }
+    found
+}
+
 /// The profile whose lighting the keyboard shows: normally the wanted one, but Apply in the app
 /// can send another profile without making it active (a preview), and its effects should run.
 fn showing_profile(st: &Store, wanted: &Profile) -> Profile {
@@ -730,7 +743,9 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
     let mut quiet_since = Instant::now();
-    let mut was_on: Option<(bool, String)> = None;
+    let mut was_on: Option<(bool, String, crate::reactive::Style, usize)> = None;
+    let mut caps_checked = Instant::now() - Duration::from_secs(1);
+    let mut caps_readable = false;
     let mut reported_failure = false;
     let mut settings = (Instant::now(), Store::load().settings);
     let mut last_profile: Option<Profile> = None;
@@ -749,6 +764,8 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
                     let sent = kb.take().or_else(|| Keyboard::open(None, false, false).ok())
                         .map(|k| k.send_frame_paced(&rest, page_gap));
                     eprintln!("lighting: {}", match sent {
+                        Some(Ok(_)) if caps_lock_on() == Some(true) => "sent the resting frame (Caps Lock is on: the keyboard keeps \
+                            the Caps key's light until Caps Lock goes off, then the next lighting change updates it)".to_string(),
                         Some(Ok(_)) => "sent the resting frame".to_string(),
                         Some(Err(e)) => format!("couldn't send the resting frame: {}", e),
                         None => "keyboard not reachable for the resting frame".to_string(),
@@ -776,7 +793,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
         }
         let on = p.reactive.enabled && crate::reactive::supported_mode(&p.light.mode);
         let animated = crate::store::is_software(&p.light.mode);
-        let state = (on, p.light.mode.clone());
+        let state = (on, p.light.mode.clone(), p.reactive.style, p.reactive_keys.len());
         if was_on.as_ref() != Some(&state) {
             if animated {
                 eprintln!("lighting: \"{}\" runs the {} effect", p.name, crate::protocol::mode_label(&p.light.mode));
@@ -792,15 +809,41 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             });
             was_on = Some(state);
         }
+        // A latch on an un-remapped Caps key shows the real Caps Lock state (so it can't get out of
+        // step, e.g. when Caps Lock is switched on another keyboard).
+        let caps_led = crate::protocol::key_by_id("Caps").map(|k| k.led);
+        let caps_latch = caps_led.filter(|_| on && !p.keys.iter().any(|(k, _)| k == "Caps"))
+            .and_then(|l| trigger_for(&p, l).filter(|t| t.style == crate::reactive::Style::Latch).map(|t| (l, t.colour)));
+        let caps_state = if caps_latch.is_some() && caps_checked.elapsed() >= Duration::from_millis(50) {
+            caps_checked = Instant::now();
+            let s = caps_lock_on();
+            caps_readable = s.is_some();
+            s
+        } else {
+            None
+        };
+        if let (Some((led, colour)), Some(state)) = (caps_latch, caps_state) {
+            if streamer.latched(led) != state {
+                streamer.set_latch(led, state, colour);
+                streamer.refresh_soon(Instant::now());
+            }
+        }
+        let follows_caps = caps_latch.is_some() && caps_readable;
         let polled = watch.poll(|node, report| {
             if !on {
                 return;
             }
             let (down, up) = keys.entry(node.to_string()).or_default().feed(report);
             for u in down {
+                if u == 0x39 {
+                    streamer.refresh_soon(Instant::now()); // Caps Lock: see Streamer::refresh_soon
+                }
                 if let Some(led) = map.get(&u) {
                     // a key set to "no trigger" doesn't flash or start a ripple
                     if let Some(t) = trigger_for(&p, *led) {
+                        if follows_caps && Some(*led) == caps_led {
+                            continue; // the Caps Lock state sets this latch (above)
+                        }
                         streamer.press(*led, t);
                     }
                 }

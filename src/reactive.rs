@@ -236,8 +236,28 @@ pub fn held_usages(report: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Keys within this distance (layout units: 1.2 keys) count as neighbours for sparkles.
+/// Keys whose centres are within 1.2 keys (layout units) count as neighbours for sparkles, and
+/// so do keys whose edges come within 0.2 keys, so wide keys like Space have neighbours along
+/// their whole length.
 const NEIGHBOUR: f32 = 1.2 * 42.0;
+const NEIGHBOUR_GAP: f32 = 0.2 * 42.0;
+
+/// Each key's neighbours, by LED (sorted, so random picks are reproducible).
+pub fn neighbours(layout: &[crate::protocol::Key]) -> HashMap<u8, Vec<u8>> {
+    let rect = |k: &crate::protocol::Key| (k.x as f32, k.y as f32, (k.x + k.w) as f32, (k.y + k.h) as f32);
+    layout.iter().map(|a| {
+        let (ax0, ay0, ax1, ay1) = rect(a);
+        let (acx, acy) = ((ax0 + ax1) / 2.0, (ay0 + ay1) / 2.0);
+        let mut near: Vec<u8> = layout.iter().filter(|b| b.led != a.led).filter(|b| {
+            let (bx0, by0, bx1, by1) = rect(b);
+            let centre = ((bx0 + bx1) / 2.0 - acx).hypot((by0 + by1) / 2.0 - acy);
+            let gap = (bx0 - ax1).max(ax0 - bx1).max(0.0).hypot((by0 - ay1).max(ay0 - by1).max(0.0));
+            centre <= NEIGHBOUR || gap <= NEIGHBOUR_GAP
+        }).map(|b| b.led).collect();
+        near.sort_unstable();
+        (a.led, near)
+    }).collect()
+}
 /// A beam reaches this far (layout units) and covers keys this close to its row or column.
 const BEAM_REACH: f32 = 320.0;
 const BEAM_HALF_ROW: f32 = 21.0;
@@ -317,14 +337,10 @@ impl Glow {
         h.1 = colour;
     }
 
-    /// Light a key and 1–2 random neighbours (within 1.2 keys), the neighbours a moment later.
-    pub fn sparkle(&mut self, led: u8, colour: Option<[u8; 3]>, centres: &HashMap<u8, (f32, f32)>) {
+    /// Light a key and 1–2 random neighbours, the neighbours a moment later.
+    pub fn sparkle(&mut self, led: u8, colour: Option<[u8; 3]>, neighbours: &HashMap<u8, Vec<u8>>) {
         self.press_colour(led, colour);
-        let Some((x, y)) = centres.get(&led).copied() else { return };
-        let mut near: Vec<u8> = centres.iter()
-            .filter(|(l, (cx, cy))| **l != led && ((cx - x).powi(2) + (cy - y).powi(2)).sqrt() <= NEIGHBOUR)
-            .map(|(l, _)| *l).collect();
-        near.sort_unstable(); // HashMap order varies: sort so the random picks are reproducible
+        let mut near = neighbours.get(&led).cloned().unwrap_or_default();
         let n = 1 + (self.random() % 2) as usize;
         for i in 0..n.min(near.len()) {
             let pick = near.remove((self.random() as usize) % near.len());
@@ -493,6 +509,9 @@ impl Glow {
 pub struct Streamer {
     glow: Glow,
     centres: HashMap<u8, (f32, f32)>,
+    neighbours: HashMap<u8, Vec<u8>>,
+    /// Times to send the current frame again even if unchanged (see `refresh_soon`).
+    refresh: Vec<std::time::Instant>,
     last_tick: Option<std::time::Instant>,
     last_send: Option<std::time::Instant>,
     /// What the keyboard shows from our last frame; None when it shows its own lighting.
@@ -501,7 +520,8 @@ pub struct Streamer {
 
 impl Default for Streamer {
     fn default() -> Self {
-        Streamer { glow: Glow::default(), centres: key_centres(), last_tick: None, last_send: None, shown: None }
+        Streamer { glow: Glow::default(), centres: key_centres(), neighbours: neighbours(crate::protocol::layout()),
+                   refresh: Vec::new(), last_tick: None, last_send: None, shown: None }
     }
 }
 
@@ -523,9 +543,9 @@ impl Streamer {
             }
             Style::Heatmap => self.glow.heat_up(led, c),
             Style::Sparkle => {
-                let centres = std::mem::take(&mut self.centres);
-                self.glow.sparkle(led, c, &centres);
-                self.centres = centres;
+                let n = std::mem::take(&mut self.neighbours);
+                self.glow.sparkle(led, c, &n);
+                self.neighbours = n;
             }
             Style::Latch => self.glow.toggle_latch(led, c),
             Style::Cooldown => self.glow.start_cooldown(led, t.cooldown_ms, c),
@@ -536,10 +556,30 @@ impl Streamer {
         self.glow.release(led);
     }
 
+    /// Latch a key on or off (rather than toggling), e.g. to follow the real Caps Lock state.
+    pub fn set_latch(&mut self, led: u8, on: bool, colour: Option<[u8; 3]>) {
+        if on != self.glow.latches.contains_key(&led) {
+            self.glow.toggle_latch(led, colour);
+        }
+    }
+
+    pub fn latched(&self, led: u8) -> bool {
+        self.glow.latches.contains_key(&led)
+    }
+
+    /// Send the frame again a few times over the next second, even if nothing changes. Lock keys
+    /// need this: while Caps Lock is on the RK61 keeps the Caps key's light as it was and ignores
+    /// frames for it, and the computer only tells the keyboard about the new lock state just
+    /// after the key press, so the frame sent on the press itself can miss.
+    pub fn refresh_soon(&mut self, now: std::time::Instant) {
+        self.refresh = [150u64, 400, 900].iter().map(|ms| now + Duration::from_millis(*ms)).collect();
+    }
+
     /// The keyboard was replugged (it shows its own lighting again) or a send failed.
     pub fn reset(&mut self) {
         self.glow = Glow::default();
         self.shown = None;
+        self.refresh.clear();
     }
 
     /// Drop every flash, latch, cooldown and heat at once; the next tick puts the plain colours
@@ -571,9 +611,11 @@ impl Streamer {
             self.glow = Glow::default();
         }
         let want = self.glow.frame_with(base, s.color, &self.centres);
-        let needed = self.shown.as_ref() != Some(&want) && (animated || self.glow.active() || self.shown.is_some());
+        let refresh = self.shown.is_some() && self.refresh.first().map(|t| now >= *t).unwrap_or(false);
+        let needed = refresh || self.shown.as_ref() != Some(&want) && (animated || self.glow.active() || self.shown.is_some());
         let due = self.last_send.map(|t| now.saturating_duration_since(t) >= FRAME_GAP).unwrap_or(true);
         if needed && due {
+            self.refresh.retain(|t| *t > now);
             self.last_send = Some(now);
             self.shown = Some(want.clone());
             return Some(want);
@@ -691,6 +733,60 @@ mod tests {
         let cooler = colour_of(&run(&mut st, t0, 60, 400, &s).unwrap(), "W");
         assert!(cooler[0] < three[0]);
         assert_eq!(run(&mut st, t0, 460, 1200, &s), Some(black())); // cooled down within the decay
+    }
+
+    #[test]
+    fn wide_keys_have_neighbours_along_their_length() {
+        let n = neighbours(crate::protocol::layout());
+        let names = |id: &str| -> Vec<&str> {
+            n[&led(id)].iter().map(|l| crate::protocol::layout().iter().find(|k| k.led == *l).unwrap().id).collect()
+        };
+        let space = names("Space");
+        for id in ["C", "V", "B", "N", "M", "LAlt", "RAlt"] {
+            assert!(space.contains(&id), "{} not next to Space: {:?}", id, space);
+        }
+        let g = names("G");
+        for id in ["F", "H", "T", "Y", "V", "B"] {
+            assert!(g.contains(&id), "{} not next to G: {:?}", id, g);
+        }
+        assert!(!g.contains(&"Esc") && !g.contains(&"Space"));
+        // and Space's sparkles land on different keys
+        let mut seen = std::collections::HashSet::new();
+        let mut glow = Glow::default();
+        for _ in 0..20 {
+            glow.sparkle(led("Space"), None, &n);
+            seen.extend(glow.pending.drain(..).map(|p| p.0));
+        }
+        assert!(seen.len() >= 4, "{:?}", seen);
+    }
+
+    #[test]
+    fn lock_keys_resend_the_frame_after_the_press() {
+        let t0 = std::time::Instant::now();
+        let mut st = Streamer::default();
+        let latch = Trigger { style: Style::Latch, colour: Some([255, 176, 0]), cooldown_ms: 0 };
+        st.press(led("Caps"), latch);
+        assert!(run(&mut st, t0, 0, 100, &on()).is_some());
+        st.press(led("Caps"), latch); // off: the keyboard may miss this frame
+        st.refresh_soon(t0 + Duration::from_millis(100));
+        let mut sends = Vec::new();
+        let mut t = 100;
+        while t < 1500 {
+            if let Some(f) = st.tick(t0 + Duration::from_millis(t), Some(&black()), &on(), false) {
+                assert_eq!(f, black());
+                sends.push(t);
+            }
+            t += 10;
+        }
+        // the change itself, then the same frame again at about +150, +400 and +900 ms
+        assert_eq!(sends.len(), 4, "{:?}", sends);
+        assert!(sends[1] >= 250 && sends[3] >= 1000 && sends[3] < 1100, "{:?}", sends);
+        // set_latch follows a state instead of toggling
+        st.set_latch(led("Caps"), true, None);
+        st.set_latch(led("Caps"), true, None);
+        assert!(st.latched(led("Caps")));
+        st.set_latch(led("Caps"), false, None);
+        assert!(!st.latched(led("Caps")));
     }
 
     #[test]
