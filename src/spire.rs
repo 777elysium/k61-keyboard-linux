@@ -267,11 +267,34 @@ pub fn setup() -> Result<Vec<String>, String> {
     let exe = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok()).ok_or("can't find the KludgeKit program")?;
     let exe = exe.to_string_lossy().to_string();
-    if exe.contains(' ') {
-        return Err(format!("the KludgeKit program's path has a space in it ({}), which CommunicationMod can't run. \
-                            Move it (e.g. to ~/.local/bin) and try again.", exe));
+    // CommunicationMod splits its command at spaces, so it runs a small launcher at a fixed path
+    // instead of the program itself (which may live in "kludgekit (2)" or similar).
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("HOME isn't set")?;
+    let launcher = home.join(".local/share/kludgekit/spire-launcher");
+    write_launcher(&launcher, &exe)?;
+    let launcher = launcher.to_string_lossy().to_string();
+    if launcher.contains(' ') {
+        return Err(format!("your home folder's path has a space in it ({}), which CommunicationMod can't run.", launcher));
     }
-    setup_into(&config_paths(), &exe)
+    setup_into(&config_paths(), &launcher)
+}
+
+/// A shell script that runs `kludgekit spire`: this program if it's still there, otherwise
+/// `kludgekit` from PATH (an install with install.sh).
+fn write_launcher(path: &std::path::Path, exe: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    let quoted = format!("'{}'", exe.replace('\'', "'\\''"));
+    let script = format!("#!/bin/sh\n# Started by CommunicationMod (Slay the Spire). Written by `kludgekit spire setup`.\n\
+                          if [ -x {q} ]; then exec {q} spire; fi\nexec kludgekit spire\n", q = quoted);
+    std::fs::write(path, script).map_err(|e| format!("{}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 fn setup_into(paths: &[std::path::PathBuf], exe: &str) -> Result<Vec<String>, String> {
@@ -281,7 +304,7 @@ fn setup_into(paths: &[std::path::PathBuf], exe: &str) -> Result<Vec<String>, St
         let mut lines: Vec<String> = old.lines()
             .filter(|l| !l.trim_start().starts_with("command=") && !l.trim_start().starts_with("runAtGameStart="))
             .map(String::from).collect();
-        lines.push(format!("command={} spire", exe.replace('\\', "\\\\").replace(':', "\\:")));
+        lines.push(format!("command={}", exe.replace('\\', "\\\\").replace(':', "\\:")));
         lines.push("runAtGameStart=true".into());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
@@ -471,11 +494,24 @@ pub mod tests {
         let cfg = dir.join("ModTheSpire/CommunicationMod/config.properties");
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::fs::write(&cfg, "#comment\ncommand=python3 bot.py\nverbose=true\n").unwrap();
-        let paths = setup_into(&[cfg.clone()], "/home/me/.local/bin/kludgekit").unwrap();
+        let paths = setup_into(&[cfg.clone()], "/home/me/.local/share/kludgekit/spire-launcher").unwrap();
         assert!(paths[0].ends_with("config.properties"));
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("#comment") && text.contains("verbose=true") && !text.contains("bot.py"), "{}", text);
-        assert!(text.lines().any(|l| l == "command=/home/me/.local/bin/kludgekit spire"), "{}", text);
+        assert!(text.lines().any(|l| l == "command=/home/me/.local/share/kludgekit/spire-launcher"), "{}", text);
+        // the launcher runs a program whose path has spaces (and quotes) in it
+        let launcher = dir.join("spire-launcher");
+        let prog_dir = dir.join("kludgekit (2)/it's here");
+        std::fs::create_dir_all(&prog_dir).unwrap();
+        let prog = prog_dir.join("kludgekit");
+        std::fs::write(&prog, "#!/bin/sh\necho \"ran with $1\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        write_launcher(&launcher, &prog.to_string_lossy()).unwrap();
+        let out = std::process::Command::new(&launcher).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran with spire");
         assert!(text.contains("runAtGameStart=true"));
         let _ = std::fs::remove_dir_all(&dir);
     }

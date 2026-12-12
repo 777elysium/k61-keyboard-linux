@@ -704,6 +704,32 @@ fn focus_thread(tx: mpsc::Sender<Report>) {
 /// Flash pressed keys (see reactive.rs). Reads the same key reports as macros, and sends frames
 /// only while something glows, plus one to restore the profile's colours.
 #[cfg(not(windows))]
+/// Colours to draw game data over when the profile uses one of the keyboard's built-in effects:
+/// its per-key colours where it has them, otherwise its effect colour.
+fn game_base(p: &Profile) -> Vec<(u8, [u8; 3])> {
+    crate::protocol::layout().iter().map(|k| {
+        let c = p.per_key.iter().find(|(id, _)| id == k.id).map(|(_, c)| *c);
+        (k.led, c.unwrap_or(if p.light.random { [40, 40, 40] } else { p.light.color }))
+    }).collect()
+}
+
+/// Write the profile's lighting again, so the keyboard runs its own effect instead of our frames.
+fn restore_effect(kb: &mut Option<Keyboard>, p: &Profile) {
+    let r = crate::device::exclusive(|| {
+        let k = match kb.take() {
+            Some(k) => k,
+            None => Keyboard::open(None, false, false)?,
+        };
+        let r = k.set_lighting(&p.light.to_light(), &p.per_key_leds());
+        *kb = Some(k);
+        r
+    });
+    eprintln!("game data: {}", match r {
+        Ok(()) => format!("ended; the keyboard runs \"{}\"'s {} effect again", p.name, p.light.mode),
+        Err(e) => format!("ended, but putting the keyboard's effect back failed: {}", e),
+    });
+}
+
 /// The computer's Caps Lock state, from the keyboard LEDs the kernel exposes (any keyboard's), or
 /// None if there are none to read.
 fn caps_lock_on() -> Option<bool> {
@@ -741,6 +767,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
     let mut streamer = Streamer::default();
     let mut effects = crate::effects::Effects::default();
     let game_layer = crate::overlay::Receiver::start(crate::overlay::PORT);
+    let mut over_effect = false; // game data is covering one of the keyboard's own effects
     let mut kb: Option<Keyboard> = None;
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
@@ -761,7 +788,11 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             streamer.clear();
             effects.stop();
             // Leave the keyboard on the profile's resting colours, not mid-flash or mid-flame.
-            if streamer.showing_frame() {
+            if streamer.showing_frame() && over_effect {
+                if let Some(p) = last_profile.as_ref() {
+                    restore_effect(&mut kb, p); // the keyboard's own effect, not a frame
+                }
+            } else if streamer.showing_frame() {
                 if let Some(rest) = last_profile.as_ref().and_then(base_colours) {
                     let sent = kb.take().or_else(|| Keyboard::open(None, false, false).ok())
                         .map(|k| k.send_frame_paced(&rest, page_gap));
@@ -867,11 +898,23 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
             keys.clear();
         }
         let now = Instant::now();
-        let base = base_colours(&p);
-        let drawn = base.as_deref().and_then(|b| effects.frame(&p, &settings.1, b, now));
-        let layer = drawn.as_deref().or(base.as_deref());
         // game data (Slay the Spire...) over the colours, under reactive keys
         let game = if settings.1.game_data { game_layer.as_ref().and_then(|g| g.latest()) } else { None };
+        let own_base = base_colours(&p);
+        // Over one of the keyboard's built-in effects, game data needs frames too: draw it over the
+        // profile's colours, and give the keyboard its effect back when the game data stops.
+        let base = own_base.clone().or_else(|| game.as_ref().map(|_| game_base(&p)));
+        if own_base.is_none() {
+            if game.is_some() {
+                over_effect = true;
+            } else if over_effect {
+                over_effect = false;
+                restore_effect(&mut kb, &p);
+                streamer.reset();
+            }
+        }
+        let drawn = base.as_deref().and_then(|b| effects.frame(&p, &settings.1, b, now));
+        let layer = drawn.as_deref().or(base.as_deref());
         let with_game = match (layer, &game) {
             (Some(l), Some(g)) => Some(crate::overlay::composite(l, g)),
             _ => None,

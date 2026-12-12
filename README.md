@@ -171,8 +171,9 @@ game itself runs natively on Linux):
 
 1. Subscribe to **ModTheSpire**, **BaseMod** and **CommunicationMod** on the Steam Workshop.
 2. Press **Settings → Game data → Set up Slay the Spire** (or run `kludgekit spire setup`). This
-   tells CommunicationMod to start `kludgekit spire` with the game. Do it again if you move the
-   KludgeKit program.
+   tells CommunicationMod to start KludgeKit with the game (through a small launcher in
+   `~/.local/share/kludgekit/`, so folder names with spaces are fine). Do it again if you move
+   the KludgeKit program.
 3. Start Slay the Spire with mods (ModTheSpire), tick BaseMod and CommunicationMod, and play.
    The helper has to be running.
 
@@ -185,7 +186,10 @@ game itself runs natively on Linux):
 | Bottom row | orange in an elite fight, pulsing purple against a boss |
 
 The board flashes red when you lose HP and green when you heal, and glows gold or pulses red
-when a run ends. Game data is drawn over your profile's colours (or Fire, the audio meter…),
+when a run ends. CommunicationMod reports the game only when it's waiting for you, so damage
+taken during the enemies' turn shows when your next turn starts. Game data works over any
+lighting mode; over one of the keyboard's built-in effects, the effect comes back when the game
+closes. Game data is drawn over your profile's colours (or Fire, the audio meter…),
 with reactive keys on top, and disappears when the game closes. Turn it off with **Show game
 data on the keys**. `kludgekit spire preview < state.json` prints what a CommunicationMod
 state would show; `~/.config/kludgekit/spire.log` says what the connector is doing.
