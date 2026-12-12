@@ -153,6 +153,9 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                         kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
                         kb.set_keymap(&p.keymap())
                     }));
+                    if r.is_ok() {
+                        store::record_showing(&p.name);
+                    }
                     if let Err(e) = r {
                         return fail(e);
                     }
@@ -186,6 +189,9 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                             kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
                             kb.set_keymap(&p.keymap())
                         }));
+                        if r.is_ok() {
+                            store::record_showing(&p.name);
+                        }
                         if let Err(e) = r {
                             return fail(format!("{} (the profile wasn't saved)", e));
                         }
@@ -241,6 +247,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             if let Err(e) = open().and_then(|kb| kb.set_lighting(&p.light.to_light(), &p.per_key_leds())) {
                 return fail(e);
             }
+            store::record_showing(&p.name);
             let _ = st.save();
             println!("{}", if dry { "Dry run, nothing sent." } else { "Done." });
             0
@@ -275,6 +282,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             if let Err(e) = open().and_then(|kb| kb.set_keymap(&p.keymap())) {
                 return fail(e);
             }
+            store::record_showing(&p.name);
             let _ = st.save();
             println!("{}", if dry { "Dry run, nothing sent." } else { "Done." });
             0
@@ -557,6 +565,7 @@ fn colors_cmd(words: &[String], flags: &std::collections::HashMap<String, String
                 if let Err(e) = Keyboard::open(None, dry, false).and_then(|kb| kb.set_lighting(&p.light.to_light(), &p.per_key_leds())) {
                     return fail(e);
                 }
+                store::record_showing(&p.name);
             }
             if let Err(e) = st.save() {
                 return fail(e);

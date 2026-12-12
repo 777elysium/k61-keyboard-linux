@@ -426,6 +426,7 @@ fn apply_unlocked(prev: Option<&Wanted>, w: &Wanted) -> Result<(), String> {
     if p_prev.map(|p| p.keys != w.profile.keys).unwrap_or(true) {
         kb.set_keymap(&w.profile.keymap())?;
     }
+    crate::store::record_showing(&w.profile.name);
     Ok(())
 }
 

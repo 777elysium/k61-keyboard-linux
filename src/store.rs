@@ -19,6 +19,17 @@ pub fn xdg_config() -> PathBuf {
         .unwrap_or_else(|| home().join(".config"))
 }
 
+/// Remember which profile was last sent to the keyboard (by the window, the helper or the command
+/// line), so the app knows which profile's edits should go to the keyboard.
+pub fn record_showing(name: &str) {
+    let _ = write_atomic(&config_dir().join("showing.txt"), name);
+}
+
+/// The profile last sent to the keyboard, if known.
+pub fn showing() -> Option<String> {
+    std::fs::read_to_string(config_dir().join("showing.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// The layout being simulated (KLUDGEKIT_SIMULATE=<layout id>): no keyboard is touched, and
 /// settings live in their own folder so nothing real changes.
 pub fn simulating() -> Option<String> {

@@ -166,12 +166,20 @@ resting colours back, so keys never stay stuck mid-flash or mid-flame.
 
 ## Applying
 
-Edits only change the preview. **Apply profile** next to the profile name (on every tab) sends the
-profile to the keyboard without changing which profile is ★ active, so you can try a game
-profile while the default stays active. Double-clicking a profile in the list, or **Use this
-profile**, makes it active and sends it. The button shows
-whether the keyboard matches what's on screen: KludgeKit keeps a fingerprint of the lighting and
-key settings the keyboard last accepted, from the app, the helper or the command line.
+Edits only change the preview until you apply them, and applying never switches the keyboard to
+another profile:
+
+- On the profile the keyboard is showing (the header says **Applied ✓** or **● Apply
+  changes**), Apply saves your changes and sends them to the keyboard.
+- On any other profile, the buttons say **Save**: your changes are saved, and the keyboard keeps
+  showing what it shows (the header names it). The profile appears with your changes when its
+  game has focus or when you make it ★ active.
+- Double-clicking a profile in the list, or **Use this profile**, is how you switch: it makes the
+  profile active and sends it.
+
+KludgeKit remembers which profile was last sent and keeps a fingerprint of the lighting and key
+settings the keyboard last accepted, whether from the app, the helper (game switching) or the
+command line.
 
 ## Exact colours
 

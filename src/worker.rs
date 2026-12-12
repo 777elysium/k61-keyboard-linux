@@ -74,14 +74,17 @@ fn run(cmd: Cmd) -> Event {
                 kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
                 kb.set_keymap(&p.keymap())
             })?;
+            crate::store::record_showing(&p.name);
             Ok(Event::Done(format!("Sent \u{201c}{}\u{201d} to the keyboard \u{2713}", p.name)))
         }),
         Cmd::Lighting(p) => open().and_then(|kb| {
             kb.set_lighting(&p.light.to_light(), &p.per_key_leds())?;
+            crate::store::record_showing(&p.name);
             Ok(Event::Done("Lighting applied \u{2713}".into()))
         }),
         Cmd::Keys(p) => open().and_then(|kb| {
             kb.set_keymap(&p.keymap())?;
+            crate::store::record_showing(&p.name);
             Ok(Event::Done(if p.keys.is_empty() { "All keys back to normal \u{2713}".into() } else { "Keys applied \u{2713}".into() }))
         }),
         Cmd::Grant => {

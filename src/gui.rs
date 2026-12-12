@@ -122,6 +122,8 @@ struct App {
     /// Fingerprints of what the keyboard last accepted (lighting, keys), re-read every second.
     written: (Option<u64>, Option<u64>),
     written_read: std::time::Instant,
+    /// The profile last sent to the keyboard (by anyone), re-read with `written`.
+    showing: Option<String>,
     /// What the helper reports about focus switching, re-read every second.
     focus_status: (String, Vec<kludgekit::focus::Seen>),
     /// "show" / "quit" from a second launch or the tray.
@@ -215,6 +217,7 @@ impl App {
             remap_key: None,
             written: (None, None),
             written_read: std::time::Instant::now() - Duration::from_secs(10),
+            showing: None,
             focus_status: (String::new(), Vec::new()),
             commands: None,
             disk_stamp: kstore::disk_stamp(),
@@ -246,6 +249,7 @@ impl App {
     fn keyboard_state(&mut self) -> KbState {
         if self.written_read.elapsed() > Duration::from_secs(1) {
             self.written = (kludgekit::device::written(protocol::SEC_LIGHT), kludgekit::device::written(protocol::SEC_KEYMAP));
+            self.showing = kstore::showing();
             self.written_read = std::time::Instant::now();
         }
         let (Some(light), Some(keys)) = self.written else { return KbState::Unknown };
@@ -258,24 +262,33 @@ impl App {
         }
     }
 
+    /// The profile the keyboard shows (last sent by anyone), or the active one if nothing's known.
+    fn showing_name(&mut self) -> String {
+        let _ = self.keyboard_state(); // refreshes the record
+        self.showing.clone().filter(|n| self.store.get(n).is_some()).unwrap_or_else(|| self.store.settings.active.clone())
+    }
+
     /// The header's Apply profile button and its badge, reachable from every tab.
     fn apply_profile_button(&mut self, ui: &mut egui::Ui) {
-        let is_active = self.profile().name == self.store.settings.active;
         let state = self.keyboard_state();
         let name = self.profile().name.clone();
-        let (text, fill, badge, tip): (&str, Option<Color32>, Option<String>, String) = match (&state, is_active) {
-            (KbState::Matches, true) => ("Applied \u{2713}", None, None,
-                "The keyboard already shows this profile. Click to send it again.".into()),
-            (KbState::Differs, true) => ("\u{25CF} Apply profile", Some(ACCENT), Some("Unapplied changes".into()),
-                "You've changed lighting or keys since this profile was last sent. Macro scripts apply by themselves.".into()),
-            (KbState::Shows(other), true) => ("\u{25CF} Apply profile", Some(ACCENT), Some(format!("Keyboard shows \u{201c}{}\u{201d}", other)),
-                "Another profile is on the keyboard (a game profile, maybe). Click to send this one.".into()),
-            (KbState::Matches, false) => ("Applied \u{2713}", None, None,
-                format!("The keyboard shows \u{201c}{}\u{201d}. The \u{2605} active profile is unchanged.", name)),
-            (_, false) => ("Apply profile", Some(ACCENT), None,
-                format!("Send \u{201c}{}\u{201d}'s lighting and keys to the keyboard. The \u{2605} active profile stays as it is; \
-                         double-click the profile or press \u{201c}Use this profile\u{201d} to make it active.", name)),
-            (KbState::Unknown, true) => ("Apply profile", None, None, "Send this profile's lighting and keys to the keyboard.".into()),
+        let showing = self.showing_name();
+        if showing != name {
+            // Not on the keyboard: Apply only saves, and the keyboard keeps what it shows.
+            let b = egui::Button::new(RichText::new("Save changes").strong()).min_size(vec2(120.0, 26.0));
+            let tip = format!("Saves your changes. The keyboard keeps showing \u{201c}{}\u{201d}; \u{201c}{}\u{201d} appears when its \
+                               game has focus, or when you make it \u{2605} active (double-click it or Use this profile).", showing, name);
+            if ui.add_enabled(!self.busy, b).on_hover_text(tip).clicked() {
+                self.apply(Cmd::Apply);
+            }
+            ui.label(RichText::new(format!("Keyboard shows \u{201c}{}\u{201d}", showing)).small().color(Color32::GRAY));
+            return;
+        }
+        let (text, fill, badge, tip): (&str, Option<Color32>, Option<String>, String) = match &state {
+            KbState::Matches => ("Applied \u{2713}", None, None, "The keyboard shows this profile as saved. Click to send it again.".into()),
+            KbState::Differs | KbState::Shows(_) => ("\u{25CF} Apply changes", Some(ACCENT), Some("Unapplied changes".into()),
+                "You've changed lighting or keys since this profile was last sent: send them to the keyboard. Macro scripts apply by themselves.".into()),
+            KbState::Unknown => ("Apply changes", None, None, "Send this profile's lighting and keys to the keyboard.".into()),
         };
         let mut b = egui::Button::new(RichText::new(text).strong()).min_size(vec2(120.0, 26.0));
         if let Some(f) = fill {
@@ -357,13 +370,20 @@ impl App {
         self.send(cmd(p), "Sending to the keyboard\u{2026}");
     }
 
-    /// Save and send (part of) the selected profile without changing which profile is active.
+    /// Save (part of) the selected profile, and send it if it's the profile the keyboard shows.
+    /// Editing any other profile never changes what's on the keyboard.
     fn apply(&mut self, cmd: fn(Profile) -> Cmd) {
         if !self.save() {
             return;
         }
         let p = self.profile().clone();
-        self.send(cmd(p), "Sending to the keyboard\u{2026}");
+        let showing = self.showing_name();
+        if p.name == showing {
+            self.send(cmd(p), "Sending to the keyboard\u{2026}");
+        } else {
+            self.say(format!("Saved \u{201c}{}\u{201d}. The keyboard still shows \u{201c}{}\u{201d}; your changes appear when \u{201c}{}\u{201d} is used.",
+                             p.name, showing, p.name), false);
+        }
     }
 
     fn load_bind_text(&mut self) {
@@ -613,6 +633,9 @@ impl App {
                         if self.store.settings.active == old {
                             self.store.settings.active = name.clone();
                         }
+                        if kstore::showing().as_deref() == Some(old.as_str()) {
+                            kstore::record_showing(&name);
+                        }
                         self.save();
                         self.say("Renamed", false);
                         close = true;
@@ -792,8 +815,11 @@ impl App {
             _ => {}
         }
         ui.add_space(14.0);
+        let on_kb = { let s = self.showing_name(); self.profile().name == s };
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply").strong()).fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new(if on_kb { "Apply" } else { "Save" }).strong()).fill(ACCENT).min_size(vec2(140.0, 32.0)))
+                .on_hover_text(if on_kb { "Save and send to the keyboard" } else { "Save. This profile isn't on the keyboard, so the keyboard doesn't change." })
+                .clicked() {
                 apply = true;
             }
             if ui.add_enabled(!busy, egui::Button::new("Lights off").min_size(vec2(120.0, 32.0))).clicked() {
@@ -1255,7 +1281,9 @@ impl App {
             self.say("Preview updated. Press \u{201c}Apply per-key colours\u{201d} to send it to the keyboard.", false);
         }
         ui.add_space(12.0);
-        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply per-key colours").strong()).fill(ACCENT).min_size(vec2(200.0, 32.0))).clicked() {
+        let on_kb = { let s = self.showing_name(); self.profile().name == s };
+        if ui.add_enabled(!busy, egui::Button::new(RichText::new(if on_kb { "Apply per-key colours" } else { "Save per-key colours" }).strong())
+            .fill(ACCENT).min_size(vec2(200.0, 32.0))).clicked() {
             apply = true;
         }
         if apply {
@@ -1425,8 +1453,10 @@ impl App {
         let busy = self.busy;
         let mut apply = false;
         let mut reset = false;
+        let on_kb = { let s = self.showing_name(); self.profile().name == s };
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Apply keys").strong()).fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new(if on_kb { "Apply keys" } else { "Save keys" }).strong())
+                .fill(ACCENT).min_size(vec2(140.0, 32.0))).clicked() {
                 apply = true;
             }
             if ui.add_enabled(!busy, egui::Button::new("Reset all keys").min_size(vec2(140.0, 32.0)))
