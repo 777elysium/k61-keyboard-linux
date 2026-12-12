@@ -1844,41 +1844,18 @@ impl App {
         ui.label(RichText::new("Game data").strong());
         ui.add_space(4.0);
         if ui.checkbox(&mut self.store.settings.game_data, "Show game data on the keys")
-            .on_hover_text("Game connectors (Slay the Spire) draw over your colours while the game runs; reactive keys stay on top")
+            .on_hover_text("Supported games draw over your colours while they run; reactive keys stay on top")
             .changed()
         {
             self.save();
         }
-        ui.label(RichText::new("Slay the Spire: subscribe to ModTheSpire, BaseMod and CommunicationMod on the Steam Workshop, press \
-            the button below, then start the game with mods and tick BaseMod and CommunicationMod. The number keys show your hand \
-            (attacks red, skills green, powers blue), the Tab row your HP, the A row your energy, the Z row incoming damage, and the \
-            bottom row elites and bosses.").small().color(Color32::GRAY));
-        ui.horizontal(|ui| {
-            if ui.button("Set up Slay the Spire").on_hover_text("Makes CommunicationMod start KludgeKit with the game").clicked() {
-                match kludgekit::spire::setup() {
-                    Ok(paths) => self.say(format!("CommunicationMod will start KludgeKit with Slay the Spire ({}).", paths.join(", ")), false),
-                    Err(e) => self.say(format!("Couldn't set up Slay the Spire: {}", e), true),
-                }
-            }
-            let status = std::fs::read_to_string(kstore::config_dir().join("spire.log")).ok()
-                .and_then(|t| t.lines().last().map(String::from));
-            ui.label(RichText::new(match status {
-                Some(l) => format!("Last: {}", l),
-                None => "Not started yet".into(),
-            }).small().color(Color32::GRAY));
-        });
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Ship of Harkinian: hearts on the number and Q rows, magic on the A row, rupees on the Z row, your tunic \
-            on Space and the time of day on the bottom row. KludgeKit reads them from the running game. Link a profile to soh.elf on \
-            the Game tab to switch to it automatically.").small().color(Color32::GRAY));
+        // reading games' memory (Ship of Harkinian, Resident Evil 4)
         if kludgekit::perm::game_read_allowed() {
             ui.label(RichText::new("\u{2713} KludgeKit can read games however you start them (Steam, a shortcut, a terminal).")
                 .small().color(Color32::from_rgb(74, 222, 128)));
         } else {
-            ui.label(RichText::new("Linux only lets a program read games it started itself (kernel.yama.ptrace_scope = 1), so right now \
-                Ship of Harkinian has to be started from here. Allow it once to have KludgeKit find the game however you start it:")
-                .small().color(WARN));
+            ui.label(RichText::new("Ship of Harkinian and Resident Evil 4 are read from the running game, which Linux only allows \
+                for games KludgeKit started itself. Allow it once so they're found however you start them:").small().color(WARN));
             ui.horizontal(|ui| {
                 if ui.button("Allow KludgeKit to read games").on_hover_text(
                     "Gives only this KludgeKit program the permission (setcap cap_sys_ptrace). Asks for your password. \
@@ -1902,49 +1879,76 @@ impl App {
                 }
             });
         }
-        ui.horizontal(|ui| {
-            ui.label("Game");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.store.settings.soh_path).desired_width(300.0)
-                .hint_text("/path/to/soh.appimage"));
-            if r.lost_focus() {
-                self.save();
-            }
-        });
-        ui.horizontal(|ui| {
-            let path = self.store.settings.soh_path.trim().to_string();
-            if ui.add_enabled(!path.is_empty(), egui::Button::new("Launch Ship of Harkinian")).clicked() {
-                self.save();
-                match service::launch_soh(&path) {
-                    Ok(()) => self.say("Starting Ship of Harkinian\u{2026} its hearts, magic and rupees show once a save is loaded.", false),
-                    Err(e) => self.say(format!("Couldn't start Ship of Harkinian: {}", e), true),
+        ui.add_space(4.0);
+        let last = |file: &str, none: &str| {
+            let full = std::fs::read_to_string(kstore::config_dir().join(file)).ok()
+                .and_then(|t| t.lines().last().map(String::from)).unwrap_or_else(|| none.to_string());
+            let warn = ["isn't allowed", "won't let", "couldn't", "Couldn't"].iter().any(|w| full.contains(w));
+            let short = if full.chars().count() > 70 { format!("{}\u{2026}", full.chars().take(68).collect::<String>()) } else { full.clone() };
+            (short, full, warn)
+        };
+        let status_line = |ui: &mut egui::Ui, (short, full, warn): (String, String, bool)| {
+            ui.label(RichText::new(format!("Last: {}", short)).small().color(if warn { WARN } else { Color32::GRAY })).on_hover_text(full);
+        };
+        let help = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).small().color(Color32::GRAY));
+        };
+
+        egui::CollapsingHeader::new("Slay the Spire").id_salt("game-spire").show(ui, |ui| {
+            help(ui, "The number keys show your hand (attacks red, skills green, powers blue), the Tab row your HP, the A row \
+                your energy, Caps and Enter your block, the Z row incoming damage, the bottom row elites and bosses, and the corners \
+                your character's colour. Needs ModTheSpire, BaseMod and CommunicationMod from the Steam Workshop: press Set up once, \
+                then start the game with mods and tick BaseMod and CommunicationMod.");
+            ui.horizontal(|ui| {
+                if ui.button("Set up").on_hover_text("Makes CommunicationMod start KludgeKit with the game").clicked() {
+                    match kludgekit::spire::setup() {
+                        Ok(paths) => self.say(format!("CommunicationMod will start KludgeKit with Slay the Spire ({}).", paths.join(", ")), false),
+                        Err(e) => self.say(format!("Couldn't set up Slay the Spire: {}", e), true),
+                    }
                 }
-            }
-            if ui.add_enabled(!path.is_empty(), egui::Button::new("Add to app menu")).on_hover_text("Adds \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app launcher").clicked() {
-                self.save();
-                match kludgekit::soh::write_shortcut(&path) {
-                    Ok(p) => self.say(format!("Added \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app menu ({}).", p), false),
-                    Err(e) => self.say(format!("Couldn't add the shortcut: {}", e), true),
-                }
-            }
-            let status = std::fs::read_to_string(kstore::config_dir().join("soh.log")).ok()
-                .and_then(|t| t.lines().last().map(String::from));
-            let full = status.unwrap_or_else(|| "Not started yet".into());
-            let short = if full.chars().count() > 90 { format!("{}\u{2026}", full.chars().take(88).collect::<String>()) } else { full.clone() };
-            ui.label(RichText::new(format!("Last: {}", short)).small().color(if full.contains("won't let") { WARN } else { Color32::GRAY }))
-                .on_hover_text(full);
+                status_line(ui, last("spire.log", "Not started yet"));
+            });
         });
 
-        ui.add_space(8.0);
-        ui.label(RichText::new("Resident Evil 4 (2005, Steam): Leon's health on the number row in the game's colours (green, orange, \
-            red), Ashley's on the Q row while she's with you, the character's colour on Esc and Backspace. Found automatically while \
-            the game runs, however you start it (needs the permission above). Link a profile to bio4.exe on the Game tab to switch \
-            to it automatically.").small().color(Color32::GRAY));
-        let status = std::fs::read_to_string(kstore::config_dir().join("re4.log")).ok()
-            .and_then(|t| t.lines().last().map(String::from));
-        let full = status.unwrap_or_else(|| "Not seen yet".into());
-        let short = if full.chars().count() > 90 { format!("{}\u{2026}", full.chars().take(88).collect::<String>()) } else { full.clone() };
-        ui.label(RichText::new(format!("Last: {}", short)).small().color(if full.contains("isn't allowed") || full.contains("couldn't") { WARN } else { Color32::GRAY }))
-            .on_hover_text(full);
+        egui::CollapsingHeader::new("Ship of Harkinian").id_salt("game-soh").show(ui, |ui| {
+            help(ui, "Hearts on the number and Q rows, magic on the A row, rupees on the Z row, your tunic on Space and the \
+                time of day on the bottom row. Link a profile to soh.elf on the Game tab to switch to it while you play.");
+            status_line(ui, last("soh.log", "Not seen yet"));
+            if !kludgekit::perm::game_read_allowed() {
+                help(ui, "Without the permission above, start the game from here:");
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.store.settings.soh_path).desired_width(260.0)
+                        .hint_text("/path/to/soh.appimage"));
+                    if r.lost_focus() {
+                        self.save();
+                    }
+                    let path = self.store.settings.soh_path.trim().to_string();
+                    if ui.add_enabled(!path.is_empty(), egui::Button::new("Launch")).clicked() {
+                        self.save();
+                        match service::launch_soh(&path) {
+                            Ok(()) => self.say("Starting Ship of Harkinian\u{2026} its hearts, magic and rupees show once a save is loaded.", false),
+                            Err(e) => self.say(format!("Couldn't start Ship of Harkinian: {}", e), true),
+                        }
+                    }
+                    if ui.add_enabled(!path.is_empty(), egui::Button::new("Add to app menu"))
+                        .on_hover_text("Adds \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app launcher").clicked()
+                    {
+                        self.save();
+                        match kludgekit::soh::write_shortcut(&path) {
+                            Ok(p) => self.say(format!("Added \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app menu ({}).", p), false),
+                            Err(e) => self.say(format!("Couldn't add the shortcut: {}", e), true),
+                        }
+                    }
+                });
+            }
+        });
+
+        egui::CollapsingHeader::new("Resident Evil 4 (2005)").id_salt("game-re4").show(ui, |ui| {
+            help(ui, "Leon's health on the number row in the game's colours (green, orange, red), Ashley's on the Q row while \
+                she's with you, your character's colour on Esc and Backspace. Start the game from Steam as usual. Link a profile \
+                to bio4.exe on the Game tab to switch to it while you play.");
+            status_line(ui, last("re4.log", "Not seen yet"));
+        });
 
         ui.add_space(16.0);
         ui.label(RichText::new("Test a layout").strong());
