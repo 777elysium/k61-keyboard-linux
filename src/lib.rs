@@ -18,6 +18,7 @@ pub mod macros;
 pub mod models;
 pub mod netlight;
 pub mod openrgb;
+pub mod overlay;
 pub mod perm;
 pub mod presets;
 pub mod protocol;
@@ -25,6 +26,7 @@ pub mod reactive;
 pub mod report;
 pub mod service;
 pub mod shutdown;
+pub mod spire;
 pub mod store;
 #[cfg(target_os = "linux")]
 pub mod tray;

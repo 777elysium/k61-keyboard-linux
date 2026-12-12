@@ -34,6 +34,7 @@ Usage:
   kludgekit info | debug             show the detected keyboard
   kludgekit report                   details of every RK keyboard, for bug reports (read-only)
   kludgekit frame-test [--color RRGGBB]  test: send ONE per-key frame (for reactive effects research)
+  kludgekit spire setup              make CommunicationMod (Slay the Spire mod) start KludgeKit
   kludgekit net-test [--e131] [--to HOST:PORT] [--universe N] [--seconds S]
                                      send a test rainbow to the network lighting receiver
   kludgekit layouts                  keyboard models and where to add layout files
@@ -371,6 +372,35 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
             println!("KludgeKit {} (commit {})", env!("CARGO_PKG_VERSION"), env!("KLUDGEKIT_COMMIT"));
             0
         }
+        "spire" => match words.get(1).map(|s| s.as_str()) {
+            None => crate::spire::run(),
+            Some("setup") => match crate::spire::setup() {
+                Ok(paths) => {
+                    for p in &paths {
+                        println!("Set CommunicationMod to start KludgeKit: {}", p);
+                    }
+                    println!("Now start Slay the Spire with mods (ModTheSpire), tick BaseMod and CommunicationMod, and play. \
+                              The keys show your hand, HP, energy and incoming damage while the helper runs.");
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            Some("preview") => {
+                // one CommunicationMod message on stdin -> each key's game colour
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                let Some(s) = crate::spire::parse(&line) else { return fail("that isn't a CommunicationMod game state".into()) };
+                let layer = crate::spire::render(&s, 0.0, None, std::time::Instant::now());
+                for k in protocol::layout() {
+                    match layer.iter().rev().find(|(l, _, _)| *l == k.led) {
+                        Some((_, c, a)) => println!("{} {} {:.2}", k.id, store::color_hex(*c), a),
+                        None => println!("{} -", k.id),
+                    }
+                }
+                0
+            }
+            Some(other) => fail(format!("'spire {}': use 'kludgekit spire setup'", other)),
+        },
         "net-test" => {
             let st = Store::load();
             let e131 = flags.contains_key("e131");

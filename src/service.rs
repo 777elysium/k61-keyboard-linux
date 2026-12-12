@@ -740,6 +740,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
     let mut keys: std::collections::HashMap<String, Keys> = std::collections::HashMap::new();
     let mut streamer = Streamer::default();
     let mut effects = crate::effects::Effects::default();
+    let game_layer = crate::overlay::Receiver::start(crate::overlay::PORT);
     let mut kb: Option<Keyboard> = None;
     let mut map_for: Option<(String, Vec<(String, String)>)> = None;
     let mut map = std::collections::HashMap::new();
@@ -869,8 +870,15 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
         let base = base_colours(&p);
         let drawn = base.as_deref().and_then(|b| effects.frame(&p, &settings.1, b, now));
         let layer = drawn.as_deref().or(base.as_deref());
+        // game data (Slay the Spire...) over the colours, under reactive keys
+        let game = if settings.1.game_data { game_layer.as_ref().and_then(|g| g.latest()) } else { None };
+        let with_game = match (layer, &game) {
+            (Some(l), Some(g)) => Some(crate::overlay::composite(l, g)),
+            _ => None,
+        };
+        let layer = with_game.as_deref().or(layer);
         last_profile = Some(p.clone());
-        if let Some(frame) = streamer.tick(now, layer, &p.reactive, drawn.is_some()) {
+        if let Some(frame) = streamer.tick(now, layer, &p.reactive, drawn.is_some() || game.is_some()) {
             if kb.is_none() {
                 kb = Keyboard::open(None, false, false).ok();
             }
@@ -894,7 +902,7 @@ fn reactive_thread(on_keyboard: Arc<Mutex<Option<Profile>>>) {
         } else if kb.is_some() && quiet_since.elapsed() > Duration::from_secs(5) {
             kb = None; // let go of the device between bursts
         }
-        std::thread::sleep(Duration::from_millis(if on || animated { 8 } else { 100 }));
+        std::thread::sleep(Duration::from_millis(if on || animated || game.is_some() { 8 } else { 30 }));
     }
 }
 

@@ -1931,6 +1931,34 @@ impl App {
                                 Open the window again from the tray icon or your app menu.").small().color(Color32::GRAY));
 
         ui.add_space(16.0);
+        ui.label(RichText::new("Game data").strong());
+        ui.add_space(4.0);
+        if ui.checkbox(&mut self.store.settings.game_data, "Show game data on the keys")
+            .on_hover_text("Game connectors (Slay the Spire) draw over your colours while the game runs; reactive keys stay on top")
+            .changed()
+        {
+            self.save();
+        }
+        ui.label(RichText::new("Slay the Spire: subscribe to ModTheSpire, BaseMod and CommunicationMod on the Steam Workshop, press \
+            the button below, then start the game with mods and tick BaseMod and CommunicationMod. The number keys show your hand \
+            (attacks red, skills green, powers blue), the Tab row your HP, the A row your energy, the Z row incoming damage, and the \
+            bottom row elites and bosses.").small().color(Color32::GRAY));
+        ui.horizontal(|ui| {
+            if ui.button("Set up Slay the Spire").on_hover_text("Makes CommunicationMod start KludgeKit with the game").clicked() {
+                match kludgekit::spire::setup() {
+                    Ok(paths) => self.say(format!("CommunicationMod will start KludgeKit with Slay the Spire ({}).", paths.join(", ")), false),
+                    Err(e) => self.say(format!("Couldn't set up Slay the Spire: {}", e), true),
+                }
+            }
+            let status = std::fs::read_to_string(kstore::config_dir().join("spire.log")).ok()
+                .and_then(|t| t.lines().last().map(String::from));
+            ui.label(RichText::new(match status {
+                Some(l) => format!("Last: {}", l),
+                None => "Not started yet".into(),
+            }).small().color(Color32::GRAY));
+        });
+
+        ui.add_space(16.0);
         ui.label(RichText::new("Test a layout").strong());
         ui.add_space(4.0);
         ui.label(RichText::new(format!("Opens a second window that simulates a keyboard: you can edit and \u{201c}apply\u{201d} \

@@ -164,6 +164,35 @@ resting colours):
 Stopping KludgeKit (Quit, logging out, `kill`, Ctrl+C) finishes the frame being sent and puts the
 resting colours back, so keys never stay stuck mid-flash or mid-flame.
 
+## Slay the Spire
+
+KludgeKit can show your Slay the Spire run on the keys, through the CommunicationMod mod (the
+game itself runs natively on Linux):
+
+1. Subscribe to **ModTheSpire**, **BaseMod** and **CommunicationMod** on the Steam Workshop.
+2. Press **Settings → Game data → Set up Slay the Spire** (or run `kludgekit spire setup`). This
+   tells CommunicationMod to start `kludgekit spire` with the game. Do it again if you move the
+   KludgeKit program.
+3. Start Slay the Spire with mods (ModTheSpire), tick BaseMod and CommunicationMod, and play.
+   The helper has to be running.
+
+| Keys | Show |
+| --- | --- |
+| 1–0 | the cards in your hand (the game's card hotkeys): attacks red, skills green, powers blue, status grey, curses purple; dim when you can't play them |
+| Tab row | HP as a bar: green, yellow, then red and pulsing when low |
+| A row | energy, one warm-white key per point; Caps and Enter go blue while you have block |
+| Z row | incoming damage: pulsing red if it's more than your block, blue if your block covers it |
+| Bottom row | orange in an elite fight, pulsing purple against a boss |
+
+The board flashes red when you lose HP and green when you heal, and glows gold or pulses red
+when a run ends. Game data is drawn over your profile's colours (or Fire, the audio meter…),
+with reactive keys on top, and disappears when the game closes. Turn it off with **Show game
+data on the keys**. `kludgekit spire preview < state.json` prints what a CommunicationMod
+state would show; `~/.config/kludgekit/spire.log` says what the connector is doing.
+
+Other connectors can use the same layer: send per-key colours to UDP `127.0.0.1:47663` (format
+in `src/overlay.rs`).
+
 ## Applying
 
 Edits only change the preview until you apply them, and applying never switches the keyboard to
