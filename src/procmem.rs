@@ -68,6 +68,21 @@ pub fn data_regions(pid: i32) -> Result<Vec<Region>, Error> {
     Ok(parse_maps(&maps, &exe))
 }
 
+/// Every writable mapping, with its path (for diagnosis).
+pub fn all_writable(pid: i32) -> Result<Vec<(Region, String)>, Error> {
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", pid)).map_err(io_err)?;
+    Ok(maps.lines().filter_map(|line| {
+        let mut f = line.split_whitespace();
+        let (range, perms) = (f.next()?, f.next()?);
+        let path = f.nth(3).unwrap_or("").to_string();
+        let (a, b) = range.split_once('-')?;
+        if !perms.starts_with("rw") {
+            return None;
+        }
+        Some((Region { start: u64::from_str_radix(a, 16).ok()?, end: u64::from_str_radix(b, 16).ok()? }, path))
+    }).collect())
+}
+
 pub fn parse_maps(maps: &str, exe: &str) -> Vec<Region> {
     let mut out: Vec<Region> = Vec::new();
     let mut last_end: Option<u64> = None;

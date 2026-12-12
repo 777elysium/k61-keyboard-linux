@@ -43,6 +43,18 @@ pub struct State {
     pub double_defense: bool,
 }
 
+/// Why a block isn't a loaded save (for `kludgekit soh doctor`).
+pub fn explain(b: &[u8]) -> String {
+    if b.len() < BLOCK {
+        return "too short".into();
+    }
+    let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let age = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    format!("age {} hearts {}/{} (sixteenths) magic level {} magic {} rupees {} -> {}",
+            age, i16_at(0x30), i16_at(0x2E), b[0x32] as i8, b[0x33] as i8, i16_at(0x34),
+            if parse(b).is_some() { "looks like a loaded save" } else { "rejected" })
+}
+
 /// Read gSaveContext's first 0x40 bytes; None unless they look like a loaded save.
 pub fn parse(b: &[u8]) -> Option<State> {
     if b.len() < BLOCK || &b[0x1C..0x22] != b"ZELDAZ" {
@@ -407,6 +419,99 @@ fn follow(mem: Mem) {
     }
     sender.send(&[]);
     eprintln!("Ship of Harkinian: the game closed");
+}
+
+/// `kludgekit soh doctor`: check every step and say where it stops.
+pub fn doctor() -> i32 {
+    println!("KludgeKit {} (commit {}) - Ship of Harkinian check", env!("CARGO_PKG_VERSION"), env!("KLUDGEKIT_COMMIT"));
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").map(|s| s.trim().to_string()).unwrap_or("(none)".into());
+    println!("ptrace_scope: {}", scope);
+    let helper = std::net::UdpSocket::bind(("127.0.0.1", crate::overlay::PORT)).is_err();
+    println!("helper listening for game data: {}", if helper { "yes" } else { "NO - start the helper (kludgekit service)" });
+    // anything that looks like the game
+    let mut any = false;
+    if let Ok(dir) = std::fs::read_dir("/proc") {
+        for e in dir.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+            let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default().trim().to_string();
+            let exe = std::fs::read_link(format!("/proc/{}/exe", pid)).map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into());
+            let l = format!("{} {}", comm, exe).to_lowercase();
+            if (l.contains("soh") || l.contains("harkinian")) && !l.contains("kludgekit") {
+                any = true;
+                let mut chain = Vec::new();
+                let mut p = pid;
+                for _ in 0..4 {
+                    match procmem::parent(p) {
+                        Some(pp) if pp > 1 => {
+                            chain.push(format!("{} ({})", pp, std::fs::read_to_string(format!("/proc/{}/comm", pp)).unwrap_or_default().trim()));
+                            p = pp;
+                        }
+                        _ => break,
+                    }
+                }
+                println!("process {}: name \"{}\", program {}\n  started by: {}", pid, comm, exe, chain.join(" <- "));
+            }
+        }
+    }
+    if !any {
+        println!("No Ship of Harkinian process is running. Start the game, load a save, and run this again.");
+        return 1;
+    }
+    let found = procmem::find(PROGRAM);
+    if found.is_empty() {
+        println!("None of those is called {}: tell Claude the names above.", PROGRAM);
+        return 1;
+    }
+    for (pid, _) in found {
+        println!("\n{} (pid {}):", PROGRAM, pid);
+        let mem = match Mem::open(pid) {
+            Ok(m) => {
+                println!("  reading allowed: yes");
+                m
+            }
+            Err(Error::Permission) => {
+                println!("  reading allowed: NO\n  {}", procmem::permission_help("Ship of Harkinian", LAUNCH_HINT));
+                continue;
+            }
+            Err(e) => {
+                println!("  reading allowed: error {:?}", e);
+                continue;
+            }
+        };
+        let regions = procmem::data_regions(pid).unwrap_or_default();
+        let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
+        println!("  program data: {} regions, {} MB", regions.len(), size / (1 << 20));
+        let hits = mem.scan(&regions, b"ZELDAZ");
+        println!("  \"ZELDAZ\" in the program data: {}", hits.len());
+        for h in hits.iter().take(8) {
+            let mut b = [0u8; BLOCK];
+            if mem.read(h - MARKER_AT, &mut b).is_ok() {
+                println!("    at {:#x}: {}", h, explain(&b));
+            }
+        }
+        if hits.is_empty() {
+            // look everywhere, to see where it lives instead
+            let all = procmem::all_writable(pid).unwrap_or_default();
+            let mut shown = 0;
+            for (r, path) in &all {
+                for h in mem.scan(&[*r], b"ZELDAZ") {
+                    if shown < 8 {
+                        let mut b = [0u8; BLOCK];
+                        let what = if mem.read(h - MARKER_AT, &mut b).is_ok() { explain(&b) } else { "unreadable".into() };
+                        println!("    elsewhere at {:#x} in {}: {}", h, if path.is_empty() { "(anonymous)" } else { path }, what);
+                    }
+                    shown += 1;
+                }
+            }
+            println!("  \"ZELDAZ\" anywhere in its memory: {}", shown);
+        }
+        match locate(&mem) {
+            Ok(Some(b)) => println!("  save data found at {:#x}: the keys should be showing it", b),
+            Ok(None) => println!("  save data not found (is a save loaded, not the title or file select?)"),
+            Err(e) => println!("  search failed: {:?}", e),
+        }
+    }
+    0
 }
 
 /// A desktop shortcut that starts Ship of Harkinian through KludgeKit.
