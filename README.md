@@ -80,7 +80,7 @@ On the **Lighting** tab, turn on **Flash keys when I press them**: a pressed key
 flash colour (white by default), stays lit while held, and fades back to its own colour (250 ms by
 default, 50–3000 ms). **Ripple** also sends a ring of light out to the neighbouring keys. It works
 with Static, Per-key colours, Off (keys light up out of darkness) and the software effects (Fire,
-Audio meter, OpenRGB); the keyboard's built-in effects are animated inside it and frames would
+Audio meter, Network); the keyboard's built-in effects are animated inside it and frames would
 hide them.
 
 **Style** sets what a press does:
@@ -140,7 +140,7 @@ own shell.) It logs focus changes, macro plays and reactive keys turning on or o
 
 ## Software effects
 
-Besides the keyboard's built-in effects, the **Effect** list has four that KludgeKit's helper
+Besides the keyboard's built-in effects, the **Effect** list has three that KludgeKit's helper
 draws about 30 times a second over your per-key colours (which also stay on the keyboard as its
 resting colours):
 
@@ -149,13 +149,9 @@ resting colours):
   virtual), bass on the left, filling from the bottom row. It records the default output's monitor
   with `parec` (or `pw-record`), follows you when you switch outputs, and shows just your colours
   when it's silent or can't record.
-- **OpenRGB**: copies a device or zone from OpenRGB. Turn on OpenRGB's SDK server, pick
-  **Find devices** (default `127.0.0.1:6742`, changeable), then a device and zone. If OpenRGB
-  closes, your colours show until it's back.
 - **Network (DDP / E1.31)**: KludgeKit listens for DDP on `127.0.0.1:4048` and E1.31 (sACN) on
   `127.0.0.1:5568`, universe 1 (all changeable; "Local network too" listens on every address).
-  Add a 61-LED DDP or E1.31 device in OpenRGB pointing there, and OpenRGB, Artemis (through
-  OpenRGB) or any LED tool can paint the keys. LED *n* is the *n*th key in physical order, rows
+  Any LED tool that sends to a network device (DDP or E1.31) can paint the keys. LED *n* is the *n*th key in physical order, rows
   top to bottom and left to right (`Esc 1 … Backspace`, `Tab … \`, `Caps … Enter`,
   `LShift … RShift`, `LCtrl Win LAlt Space RAlt Menu RCtrl Fn`); for E1.31, channels from 1 are
   R, G, B per LED. Without a sender, your colours show. Try it with `kludgekit net-test`
@@ -217,7 +213,7 @@ of Ocarina of Time):
 The board flashes red when you're hurt and green when you heal, and pulses red when Link falls.
 
 The game doesn't share this data, so KludgeKit reads it from the game's memory (read-only; it
-finds the save data by its "ZELDAZ" marker, so game updates don't need new addresses). Linux
+recognises the save data by its shape, so game updates don't need new addresses). Linux
 allows that when KludgeKit starts the game, which is why it's launched through KludgeKit: on
 Bazzite and most distributions (`kernel.yama.ptrace_scope = 1`) a program may only read the
 memory of programs it started, so other apps can't read, say, your browser's. To start the game
@@ -291,8 +287,7 @@ colours** gives you the map of the profile you're editing. From the command line
   `reactive` is a colour, `null` (the key never triggers), `"inherit"` (the profile's), or
   `{"color": "#00E5FF", "style": "latch", "cooldown_s": 8}` (any part; a cooldown time on its
   own makes it a cooldown key). Either `base` or `reactive` can be left out.
-- **lighting.mode** can also be `fire`, `audio` or `openrgb` (with
-  `"openrgb": {"controller": "…", "zone": "…"}`).
+- **lighting.mode** can also be `fire`, `audio` or `network`.
 - Keys are named by key ids (`LShift`, `Caps`) or common names (`LeftShift`, `LeftCtrl`,
   `CapsLock`, `Escape`, `KEY_W`, `KeyW`, `Digit1`, `[`). Colours are `#RRGGBB` in any case.
 

@@ -112,9 +112,6 @@ struct App {
     /// The Style tool's style and cooldown (seconds).
     key_style: kludgekit::reactive::Style,
     key_cooldown_s: f32,
-    /// OpenRGB devices from the last "Find devices" (filled in by a thread).
-    openrgb_found: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<kludgekit::openrgb::Controller>, String>>>>,
-    openrgb_looking: bool,
     /// RK keyboards plugged in: (vid, pid, writable), re-read every 2 seconds.
     detected: Vec<(u16, u16, bool)>,
     detected_at: std::time::Instant,
@@ -209,8 +206,6 @@ impl App {
             reactive_tool: ReactiveTool::Colour,
             key_style: kludgekit::reactive::Style::Latch,
             key_cooldown_s: 5.0,
-            openrgb_found: Default::default(),
-            openrgb_looking: false,
             detected: Vec::new(),
             detected_at: std::time::Instant::now() - Duration::from_secs(10),
             map_clear_others: false,
@@ -780,7 +775,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Speed");
-                ui.add_enabled_ui(!matches!(l.mode.as_str(), "static" | "off" | "custom" | "audio" | "openrgb" | "network"), |ui| {
+                ui.add_enabled_ui(!matches!(l.mode.as_str(), "static" | "off" | "custom" | "audio" | "network"), |ui| {
                     ui.add(egui::Slider::new(&mut l.speed, 0..=15));
                 });
                 ui.end_row();
@@ -810,7 +805,6 @@ impl App {
                                         Keys without signal show your per-key colours; silence shows only them. Needs parec or pw-record \
                                         (PipeWire), and the helper running.").color(Color32::GRAY));
             }
-            "openrgb" => self.openrgb_panel(ui),
             "network" => self.network_panel(ui),
             _ => {}
         }
@@ -840,8 +834,8 @@ impl App {
     /// Network mode: where KludgeKit listens for DDP / E1.31, and the LED order.
     fn network_panel(&mut self, ui: &mut egui::Ui) {
         let leds = protocol::layout().len();
-        ui.label(RichText::new(format!("Other programs paint the keyboard as a strip of {} LEDs: OpenRGB (add an E1.31 or DDP device), \
-            Artemis through OpenRGB, or any LED tool. The helper listens while this effect is on; when nothing arrives, your per-key \
+        ui.label(RichText::new(format!("Other programs paint the keyboard as a strip of {} LEDs over DDP or E1.31 (any LED tool \
+            that can send to a network device). The helper listens while this effect is on; when nothing arrives, your per-key \
             colours show.", leds)).color(Color32::GRAY));
         ui.add_space(4.0);
         let st = &mut self.store.settings;
@@ -897,90 +891,6 @@ impl App {
             ui.monospace(format!("{:>2}\u{2013}{:<2} {}", first, order.len() - 1, line));
             ui.label(RichText::new("Rows top to bottom, keys left to right. Test it with: kludgekit net-test (or --e131)").small().color(Color32::GRAY));
         });
-    }
-
-    /// OpenRGB mode: where OpenRGB's SDK server is, and which device or zone to copy.
-    fn openrgb_panel(&mut self, ui: &mut egui::Ui) {
-        let sel = self.sel;
-        ui.label(RichText::new("Copies the colours of a device or zone OpenRGB controls (start OpenRGB with its SDK server on). \
-                                When OpenRGB isn't reachable, your per-key colours show.").color(Color32::GRAY));
-        ui.add_space(4.0);
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label("Server");
-            changed |= ui.add(egui::TextEdit::singleline(&mut self.store.settings.openrgb_host).desired_width(120.0)).lost_focus();
-            ui.label(":");
-            let mut port = self.store.settings.openrgb_port as u32;
-            if ui.add(egui::DragValue::new(&mut port).range(1..=65535)).changed() {
-                self.store.settings.openrgb_port = port as u16;
-                changed = true;
-            }
-            if ui.add_enabled(!self.openrgb_looking, egui::Button::new("Find devices")).clicked() {
-                let (host, port) = (self.store.settings.openrgb_host.clone(), self.store.settings.openrgb_port);
-                let found = self.openrgb_found.clone();
-                let ctx = ui.ctx().clone();
-                self.openrgb_looking = true;
-                std::thread::spawn(move || {
-                    let r = kludgekit::openrgb::list(&host, port);
-                    if let Ok(mut f) = found.lock() {
-                        *f = Some(r);
-                    }
-                    ctx.request_repaint();
-                });
-            }
-            if ui.small_button("Default").on_hover_text("127.0.0.1:6742").clicked() {
-                self.store.settings.openrgb_host = kstore::OPENRGB_HOST.into();
-                self.store.settings.openrgb_port = kstore::OPENRGB_PORT;
-                changed = true;
-            }
-        });
-        if let Some(r) = self.openrgb_found.lock().ok().and_then(|f| f.clone()) {
-            self.openrgb_looking = false;
-            match r {
-                Err(e) => {
-                    ui.label(RichText::new(e).color(WARN));
-                }
-                Ok(list) if list.is_empty() => {
-                    ui.label(RichText::new("OpenRGB has no devices.").color(WARN));
-                }
-                Ok(list) => {
-                    let l = &mut self.store.profiles[sel].light;
-                    ui.horizontal(|ui| {
-                        ui.label("Device");
-                        let before = (l.openrgb_controller.clone(), l.openrgb_zone.clone());
-                        egui::ComboBox::new("orgb-dev", "").width(200.0)
-                            .selected_text(if l.openrgb_controller.is_empty() { "First device".to_string() } else { l.openrgb_controller.clone() })
-                            .show_ui(ui, |ui| {
-                                for c in &list {
-                                    ui.selectable_value(&mut l.openrgb_controller, c.name.clone(), &c.name);
-                                }
-                            });
-                        let zones: Vec<String> = list.iter().find(|c| c.name == l.openrgb_controller)
-                            .map(|c| c.zones.iter().map(|z| z.name.clone()).collect()).unwrap_or_default();
-                        if !zones.contains(&l.openrgb_zone) {
-                            l.openrgb_zone.clear();
-                        }
-                        ui.label("Zone");
-                        egui::ComboBox::new("orgb-zone", "").width(160.0)
-                            .selected_text(if l.openrgb_zone.is_empty() { "Whole device".to_string() } else { l.openrgb_zone.clone() })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut l.openrgb_zone, String::new(), "Whole device");
-                                for z in &zones {
-                                    ui.selectable_value(&mut l.openrgb_zone, z.clone(), z);
-                                }
-                            });
-                        changed |= before != (l.openrgb_controller.clone(), l.openrgb_zone.clone());
-                    });
-                }
-            }
-        } else if !self.store.profiles[sel].light.openrgb_controller.is_empty() {
-            let l = &self.store.profiles[sel].light;
-            ui.label(format!("Copying {}{}. Press Find devices to change it.", l.openrgb_controller,
-                             if l.openrgb_zone.is_empty() { String::new() } else { format!(" / {}", l.openrgb_zone) }));
-        }
-        if changed {
-            self.save();
-        }
     }
 
     /// Reactive keys: on/off, flash colour, fade. Saved at once; the helper picks it up by itself

@@ -1,5 +1,5 @@
 //! Network lighting: KludgeKit listens for DDP and E1.31 (sACN) packets on this computer, so
-//! OpenRGB (an E1.31 or DDP device), Artemis through OpenRGB, or any LED tool can paint the
+//! any LED tool that sends to a network device (OpenRGB's E1.31 devices, for one) can paint the
 //! keyboard as one strip of LEDs. The helper draws what arrives in its 30 FPS loop, with reactive
 //! keys on top; when nothing has arrived for a moment the per-key colours show.
 //!

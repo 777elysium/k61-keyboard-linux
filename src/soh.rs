@@ -1,8 +1,9 @@
 //! Ship of Harkinian (the native PC port of Ocarina of Time) on the keys.
 //!
 //! The game doesn't share its state, so this reads it from the running `soh.elf`'s memory
-//! (procmem.rs): `gSaveContext`, found by its "ZELDAZ" marker in the program's own data and
-//! checked for sane values, so no addresses are hard-coded. Only fields before offset 0x40 are
+//! (procmem.rs): `gSaveContext`, found in the program's own data by its shape (about twenty
+//! fields with narrow valid ranges; Ship of Harkinian doesn't keep the original "ZELDAZ" marker
+//! there), so no addresses are hard-coded. Only fields before offset 0x40 are
 //! used; Ship of Harkinian enlarged a structure after that, so later offsets differ from the
 //! original game's. Nothing is ever written to the game.
 //!
@@ -27,9 +28,8 @@ use std::time::{Duration, Instant};
 
 pub const SOURCE: &str = "Ship of Harkinian";
 pub const PROGRAM: &str = "soh.elf";
-/// The block read each frame: gSaveContext's first 0x40 bytes ("ZELDAZ" at 0x1C).
+/// The block read each frame: gSaveContext's first 0x40 bytes.
 const BLOCK: usize = 0x40;
-const MARKER_AT: u64 = 0x1C;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct State {
@@ -55,13 +55,28 @@ pub fn explain(b: &[u8]) -> String {
             if parse(b).is_some() { "looks like a loaded save" } else { "rejected" })
 }
 
-/// Read gSaveContext's first 0x40 bytes; None unless they look like a loaded save.
+/// Read gSaveContext's first 0x40 bytes; None unless they look like a loaded save. Ship of
+/// Harkinian doesn't keep the original "ZELDAZ" marker in it, so the block is recognised by its
+/// shape: about twenty fields that each have a narrow valid range, which random memory
+/// essentially never matches all at once.
 pub fn parse(b: &[u8]) -> Option<State> {
-    if b.len() < BLOCK || &b[0x1C..0x22] != b"ZELDAZ" {
+    if b.len() < BLOCK {
         return None;
     }
     let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
     let i32_at = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let flag = |o: usize| b[o] <= 1;
+    let shape = (-1..=0xFFFF).contains(&i32_at(0x00)) // entranceIndex
+        && (0..=0xFFFF).contains(&i32_at(0x08)) // cutsceneIndex
+        && (0..=1).contains(&i32_at(0x10)) // nightFlag
+        && (0..=100_000).contains(&i32_at(0x14)) && (0..=100_000).contains(&i32_at(0x18)) // days
+        && (0..=1).contains(&i16_at(0x2C)) // n64ddFlag
+        && u16_at(0x36) <= 8 // Biggoron sword durability
+        && flag(0x3A) && flag(0x3C) && flag(0x3D) && flag(0x3E) && b[0x3F] <= 4;
+    if !shape {
+        return None;
+    }
     let s = State {
         capacity: i16_at(0x2E),
         health: i16_at(0x30),
@@ -74,8 +89,9 @@ pub fn parse(b: &[u8]) -> Option<State> {
     let age = i32_at(0x04);
     let sane = (0x30..=0x140).contains(&s.capacity) && s.capacity % 0x10 == 0
         && (0..=s.capacity).contains(&s.health)
-        && (0..=2).contains(&s.magic_level) && (0..=96).contains(&s.magic)
-        && (0..=9999).contains(&s.rupees) && (age == 0 || age == 1);
+        && (0..=2).contains(&s.magic_level) && s.magic >= 0 && s.magic as i32 <= s.magic_level as i32 * 48
+        && (0..=9999).contains(&s.rupees) && (age == 0 || age == 1)
+        && (s.magic_level == 0 || b[0x3A] == 1); // magic needs the magic flag
     sane.then_some(s)
 }
 
@@ -148,17 +164,37 @@ pub fn render(s: Option<&State>, t: f32, flash: Option<Flash>, now: Instant) -> 
     out
 }
 
-/// Find gSaveContext: "ZELDAZ" in the program's data where the values around it make sense.
-pub fn locate(mem: &Mem) -> Result<Option<u64>, Error> {
-    let regions = procmem::data_regions(mem.pid)?;
-    for hit in mem.scan(&regions, b"ZELDAZ") {
-        let Some(base) = hit.checked_sub(MARKER_AT) else { continue };
-        let mut b = [0u8; BLOCK];
-        if mem.read(base, &mut b).is_ok() && parse(&b).is_some() {
-            return Ok(Some(base));
+/// Every place in the program's data that looks like a loaded gSaveContext (4-byte aligned).
+pub fn candidates(mem: &Mem) -> Result<Vec<u64>, Error> {
+    const CHUNK: u64 = 4 << 20;
+    let mut out = Vec::new();
+    for r in procmem::data_regions(mem.pid)? {
+        let mut at = r.start;
+        while at + BLOCK as u64 <= r.end {
+            let len = CHUNK.min(r.end - at) as usize;
+            let tail = (BLOCK as u64).min(r.end - at - len as u64) as usize;
+            let mut buf = vec![0u8; len + tail];
+            if mem.read(at, &mut buf).is_ok() {
+                let mut i = 0;
+                while i + BLOCK <= buf.len() && i < len {
+                    // cheap first test: heart capacity, whole hearts from 3 to 20
+                    let cap = i16::from_le_bytes([buf[i + 0x2E], buf[i + 0x2F]]);
+                    if (0x30..=0x140).contains(&cap) && cap % 16 == 0 && parse(&buf[i..i + BLOCK]).is_some() {
+                        out.push(at + i as u64);
+                    }
+                    i += 4;
+                }
+            }
+            at += len as u64;
         }
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// Find gSaveContext. If more than one place fits (very unlikely), the first is used; the
+/// next frames' checks drop it if it stops looking like a save.
+pub fn locate(mem: &Mem) -> Result<Option<u64>, Error> {
+    Ok(candidates(mem)?.into_iter().next())
 }
 
 fn status(msg: &str) {
@@ -481,29 +517,39 @@ pub fn doctor() -> i32 {
         let regions = procmem::data_regions(pid).unwrap_or_default();
         let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
         println!("  program data: {} regions, {} MB", regions.len(), size / (1 << 20));
-        let hits = mem.scan(&regions, b"ZELDAZ");
-        println!("  \"ZELDAZ\" in the program data: {}", hits.len());
-        for h in hits.iter().take(8) {
+        let found = candidates(&mem).unwrap_or_default();
+        println!("  places shaped like the save data: {}", found.len());
+        for c in found.iter().take(8) {
             let mut b = [0u8; BLOCK];
-            if mem.read(h - MARKER_AT, &mut b).is_ok() {
-                println!("    at {:#x}: {}", h, explain(&b));
+            if mem.read(*c, &mut b).is_ok() {
+                println!("    at {:#x}: {}", c, explain(&b));
             }
         }
-        if hits.is_empty() {
-            // look everywhere, to see where it lives instead
-            let all = procmem::all_writable(pid).unwrap_or_default();
-            let mut shown = 0;
-            for (r, path) in &all {
-                for h in mem.scan(&[*r], b"ZELDAZ") {
-                    if shown < 8 {
-                        let mut b = [0u8; BLOCK];
-                        let what = if mem.read(h - MARKER_AT, &mut b).is_ok() { explain(&b) } else { "unreadable".into() };
-                        println!("    elsewhere at {:#x} in {}: {}", h, if path.is_empty() { "(anonymous)" } else { path }, what);
+        if found.is_empty() {
+            // places whose heart count, health and age alone fit, with their bytes (to see what differs)
+            let mut near = 0;
+            for r in &regions {
+                let mut at = r.start;
+                while at + BLOCK as u64 <= r.end && near < 6 {
+                    let len = (4u64 << 20).min(r.end - at) as usize;
+                    let mut buf = vec![0u8; len];
+                    if mem.read(at, &mut buf).is_ok() {
+                        let mut i = 0;
+                        while i + BLOCK <= len && near < 6 {
+                            let cap = i16::from_le_bytes([buf[i + 0x2E], buf[i + 0x2F]]);
+                            let hp = i16::from_le_bytes([buf[i + 0x30], buf[i + 0x31]]);
+                            let age = i32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+                            if (0x30..=0x140).contains(&cap) && cap % 16 == 0 && (0..=cap).contains(&hp) && (age == 0 || age == 1) {
+                                let hex: Vec<String> = buf[i..i + BLOCK].iter().map(|x| format!("{:02x}", x)).collect();
+                                println!("    near miss at {:#x}: {}\n      {}", at + i as u64, explain(&buf[i..i + BLOCK]), hex.join(""));
+                                near += 1;
+                            }
+                            i += 4;
+                        }
                     }
-                    shown += 1;
+                    at += len as u64;
                 }
             }
-            println!("  \"ZELDAZ\" anywhere in its memory: {}", shown);
         }
         match locate(&mem) {
             Ok(Some(b)) => println!("  save data found at {:#x}: the keys should be showing it", b),
@@ -542,6 +588,7 @@ mod tests {
     /// A save block like gSaveContext's start: adult Link, 6 of 10 hearts and a half, magic.
     pub fn block(health: i16, capacity: i16, magic_level: i8, magic: i8, rupees: i16) -> Vec<u8> {
         let mut b = vec![0u8; BLOCK];
+        b[0x3A] = (magic_level > 0) as u8; // isMagicAcquired
         b[0x04..0x08].copy_from_slice(&0i32.to_le_bytes()); // adult
         b[0x1C..0x22].copy_from_slice(b"ZELDAZ");
         b[0x2E..0x30].copy_from_slice(&capacity.to_le_bytes());
@@ -563,9 +610,6 @@ mod tests {
         assert_eq!((s.health, s.capacity, s.magic_level, s.magic, s.rupees, s.child), (104, 160, 1, 30, 150, false));
         assert!(parse(&block(200, 160, 1, 30, 0)).is_none()); // more health than containers
         assert!(parse(&block(16, 7, 0, 0, 0)).is_none()); // not whole hearts
-        let mut bad = block(48, 48, 0, 0, 0);
-        bad[0x1C] = b'X';
-        assert!(parse(&bad).is_none());
         assert!(parse(&[0u8; 10]).is_none());
     }
 
@@ -621,21 +665,35 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_save_context_in_memory() {
-        // a fake gSaveContext in our own memory, found the same way as in the game
-        let mut fake = vec![0u8; 4096];
-        fake[100..100 + 6].copy_from_slice(b"ZELDAZ"); // a decoy with junk around it
-        let real = block(48, 48, 0, 0, 10);
-        fake[2000..2000 + BLOCK].copy_from_slice(&real);
-        let m = Mem::open(std::process::id() as i32).unwrap();
-        let start = fake.as_ptr() as u64;
-        let regions = [procmem::Region { start, end: start + fake.len() as u64 }];
-        let hits: Vec<u64> = m.scan(&regions, b"ZELDAZ").into_iter()
-            .filter(|h| {
-                let mut b = [0u8; BLOCK];
-                m.read(h - MARKER_AT, &mut b).is_ok() && parse(&b).is_some()
-            }).collect();
-        assert_eq!(hits, vec![start + 2000 + 0x1C]);
-        std::hint::black_box(&fake);
+    fn the_shape_check_needs_no_marker_and_rejects_random_memory() {
+        let mut b = block(48, 48, 0, 0, 10);
+        b[0x1C..0x22].copy_from_slice(&[0; 6]); // Ship of Harkinian leaves the marker empty
+        assert!(parse(&b).is_some());
+        let mut magic_without_flag = block(48, 48, 1, 10, 0);
+        magic_without_flag[0x3A] = 0;
+        assert!(parse(&magic_without_flag).is_none());
+        // pseudo-random blocks never pass
+        let mut x: u32 = 12345;
+        let mut passed = 0;
+        for _ in 0..200_000 {
+            let mut r = [0u8; BLOCK];
+            for v in r.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *v = x as u8;
+            }
+            if parse(&r).is_some() {
+                passed += 1;
+            }
+        }
+        assert_eq!(passed, 0);
+        // nor do small-number tables that happen to have a plausible heart count
+        let mut table = [0u8; BLOCK];
+        for (i, v) in table.iter_mut().enumerate() {
+            *v = (i % 7) as u8;
+        }
+        table[0x2E] = 0x30;
+        assert!(parse(&table).is_none());
     }
 }

@@ -160,7 +160,7 @@ pub fn color_hex(c: [u8; 3]) -> String {
 
 /// Effects the helper draws on this computer, frame by frame (render loop in service.rs).
 /// The keyboard shows the per-key colours underneath them.
-pub const SOFTWARE_MODES: [&str; 4] = ["fire", "audio", "openrgb", "network"];
+pub const SOFTWARE_MODES: [&str; 3] = ["fire", "audio", "network"];
 
 pub fn is_software(mode: &str) -> bool {
     SOFTWARE_MODES.contains(&mode)
@@ -179,15 +179,12 @@ pub struct LightSettings {
     pub brightness: u8,
     pub speed: u8,
     pub direction: u8,
-    /// OpenRGB mode: the controller (by name) and zone (empty = the whole device) to copy.
-    pub openrgb_controller: String,
-    pub openrgb_zone: String,
 }
 
 impl Default for LightSettings {
     fn default() -> Self {
         LightSettings { mode: "static".into(), color: [0x6c, 0x8c, 0xff], random: false,
-                        brightness: 15, speed: 10, direction: 0, openrgb_controller: String::new(), openrgb_zone: String::new() }
+                        brightness: 15, speed: 10, direction: 0 }
     }
 }
 
@@ -195,15 +192,14 @@ impl LightSettings {
     pub fn from_json(j: &Json) -> Self {
         let d = LightSettings::default();
         LightSettings {
-            mode: j.get("mode").and_then(|v| v.str()).filter(|m| protocol::mode_id(m).is_some())
-                .map(String::from).unwrap_or(d.mode),
+            // "openrgb" (a mode in earlier test builds, now removed) opens as per-key colours
+            mode: j.get("mode").and_then(|v| v.str()).map(|m| if m == "openrgb" { "custom" } else { m })
+                .filter(|m| protocol::mode_id(m).is_some()).map(String::from).unwrap_or(d.mode),
             color: j.get("color").and_then(|v| v.str()).and_then(parse_color).unwrap_or(d.color),
             random: j.get("random").and_then(|v| v.boolean()).unwrap_or(false),
             brightness: j.get("brightness").and_then(|v| v.int()).unwrap_or(15).clamp(0, 15) as u8,
             speed: j.get("speed").and_then(|v| v.int()).unwrap_or(10).clamp(0, 15) as u8,
             direction: j.get("direction").and_then(|v| v.int()).unwrap_or(0).clamp(0, 3) as u8,
-            openrgb_controller: j.get("openrgb").and_then(|o| o.get("controller")).and_then(|v| v.str()).unwrap_or("").to_string(),
-            openrgb_zone: j.get("openrgb").and_then(|o| o.get("zone")).and_then(|v| v.str()).unwrap_or("").to_string(),
         }
     }
     pub fn to_json(&self) -> Json {
@@ -214,7 +210,6 @@ impl LightSettings {
             ("brightness", json::n(self.brightness as i64)),
             ("speed", json::n(self.speed as i64)),
             ("direction", json::n(self.direction as i64)),
-            ("openrgb", json::obj(vec![("controller", json::s(&self.openrgb_controller)), ("zone", json::s(&self.openrgb_zone))])),
         ])
     }
     pub fn to_light(&self) -> Light {
@@ -651,9 +646,6 @@ pub struct Settings {
     pub start_at_login: bool,
     /// Automatic switching follows the focused window (KDE Plasma) instead of running games.
     pub switch_on_focus: bool,
-    /// Where OpenRGB's SDK server listens (OpenRGB lighting mode).
-    pub openrgb_host: String,
-    pub openrgb_port: u16,
     /// Network lighting (DDP / E1.31 receiver): address to listen on, ports (0 = off), universe.
     pub net_bind: String,
     pub ddp_port: u16,
@@ -665,8 +657,6 @@ pub struct Settings {
     pub soh_path: String,
 }
 
-pub const OPENRGB_HOST: &str = "127.0.0.1";
-pub const OPENRGB_PORT: u16 = 6742;
 
 /// Running in a KDE Plasma session (where focus switching works).
 pub fn is_kde() -> bool {
@@ -676,7 +666,7 @@ pub fn is_kde() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true,
-                   switch_on_focus: is_kde(), openrgb_host: OPENRGB_HOST.into(), openrgb_port: OPENRGB_PORT,
+                   switch_on_focus: is_kde(),
                    net_bind: crate::netlight::BIND.into(), ddp_port: crate::netlight::DDP_PORT,
                    e131_port: crate::netlight::E131_PORT, e131_universe: 1, game_data: true,
                    soh_path: String::new() }
@@ -732,12 +722,6 @@ impl Store {
                 settings.ddp_port = port("ddp_port", crate::netlight::DDP_PORT);
                 settings.e131_port = port("e131_port", crate::netlight::E131_PORT);
                 settings.e131_universe = n.get("universe").and_then(|v| v.int()).filter(|u| (1..=63999).contains(u)).unwrap_or(1) as u16;
-            }
-            if let Some(o) = j.get("openrgb") {
-                settings.openrgb_host = o.get("host").and_then(|v| v.str()).map(str::trim).filter(|h| !h.is_empty())
-                    .unwrap_or(OPENRGB_HOST).to_string();
-                settings.openrgb_port = o.get("port").and_then(|v| v.int()).filter(|p| (1..=65535).contains(p))
-                    .unwrap_or(OPENRGB_PORT as i64) as u16;
             }
         }
         let mut profiles = Vec::new();
@@ -827,7 +811,6 @@ impl Store {
             ("tray", Json::Bool(s.tray)),
             ("start_at_login", Json::Bool(s.start_at_login)),
             ("switch_on", json::s(if s.switch_on_focus { "focused" } else { "running" })),
-            ("openrgb", json::obj(vec![("host", json::s(&s.openrgb_host)), ("port", json::n(s.openrgb_port as i64))])),
             ("game_data", Json::Bool(s.game_data)),
             ("soh_path", json::s(&s.soh_path)),
             ("network", json::obj(vec![("bind", json::s(&s.net_bind)), ("ddp_port", json::n(s.ddp_port as i64)),
@@ -1047,6 +1030,9 @@ mod reactive_settings_tests {
         // older builds read "ripple" and the plain per-key forms
         let j = p.to_json().to_string();
         assert!(j.contains("\"ripple\":true") && j.contains("\"Tab\":null") && j.contains("\"W\":\"#00e5ff\""), "{}", j);
+        // the OpenRGB effect from earlier test builds is gone: such profiles open as per-key colours
+        let orgb = Profile::from_json(&crate::json::parse(r##"{"name":"o","lighting":{"mode":"openrgb","openrgb":{"controller":"x"}}}"##).unwrap()).unwrap();
+        assert_eq!(orgb.light.mode, "custom");
         let older = Profile::from_json(&crate::json::parse(r##"{"name":"o","reactive":{"enabled":true,"ripple":true,"keys":{"W":"#ffffff","Tab":null}}}"##).unwrap()).unwrap();
         assert_eq!(older.reactive.style, Style::Ripple);
         assert_eq!(older.reactive_keys, vec![KeyReactive::colour("W", [255, 255, 255]), KeyReactive::off("Tab")]);

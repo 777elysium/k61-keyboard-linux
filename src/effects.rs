@@ -3,11 +3,11 @@
 //!
 //! - **Fire**: flickering flames (deep red, orange, gold) rising from the bottom row.
 //! - **Audio meter**: a spectrum of what the computer is playing (audio.rs), one band per column.
-//! - **OpenRGB**: the colours of a device or zone in OpenRGB (openrgb.rs).
+//! - **Network**: colours sent by other programs over DDP or E1.31 (netlight.rs).
 //!
 //! Each effect is a base layer: it's drawn over the profile's per-key colours (which show through
 //! where the effect is dark or silent), and reactive keys are drawn on top. With nothing to show
-//! (silence, OpenRGB not running) the result is exactly the per-key colours.
+//! (silence, no sender) the result is exactly the per-key colours.
 
 use crate::store::Profile;
 use std::collections::HashMap;
@@ -140,28 +140,6 @@ pub fn meter_bands(grid: &Grid) -> usize {
     per_row.values().copied().max().unwrap_or(14).clamp(4, 24)
 }
 
-// ---------------------------------------------------------------- OpenRGB
-
-/// Lay a strip or matrix of OpenRGB colours over the keys. A matrix (rows of LED indexes, None
-/// for gaps) is stretched over the keyboard; a strip is spread left to right.
-pub fn from_leds(grid: &Grid, base: &[(u8, [u8; 3])], colours: &[[u8; 3]], matrix: Option<&crate::openrgb::Matrix>) -> Frame {
-    if colours.is_empty() {
-        return base.to_vec();
-    }
-    base.iter().map(|(led, c)| {
-        let Some((x, y, _)) = grid.keys.get(led) else { return (*led, *c) };
-        let idx = match matrix {
-            Some(m) if m.width > 0 && m.height > 0 => {
-                let col = ((x * m.width as f32) as usize).min(m.width - 1);
-                let row = ((y * m.height as f32) as usize).min(m.height - 1);
-                m.cells[row * m.width + col]
-            }
-            _ => Some(((x * colours.len() as f32) as usize).min(colours.len() - 1)),
-        };
-        (*led, idx.and_then(|i| colours.get(i).copied()).unwrap_or(*c))
-    }).collect()
-}
-
 /// Network-strip pixels onto the keys: pixel n lights the nth LED of `strip`.
 pub fn from_strip(base: &[(u8, [u8; 3])], strip: &[u8], pixels: &[[u8; 3]]) -> Frame {
     base.iter().map(|(led, c)| {
@@ -172,13 +150,12 @@ pub fn from_strip(base: &[(u8, [u8; 3])], strip: &[u8], pixels: &[[u8; 3]]) -> F
 
 // ---------------------------------------------------------------- the effects together
 
-/// Draws the profile's software effect, if it has one. Owns the audio capture and the OpenRGB
-/// connection, starting them when their effect is chosen and stopping them when it isn't.
+/// Draws the profile's software effect, if it has one. Owns the audio capture and the network
+/// receiver, starting them when their effect is chosen and stopping them when it isn't.
 pub struct Effects {
     grid: Grid,
     started: Instant,
     audio: Option<crate::audio::Meter>,
-    openrgb: Option<crate::openrgb::Feed>,
     network: Option<crate::netlight::Receiver>,
     /// LEDs in network-strip order.
     strip: Vec<u8>,
@@ -186,20 +163,17 @@ pub struct Effects {
 
 impl Default for Effects {
     fn default() -> Self {
-        Effects { grid: Grid::current(), started: Instant::now(), audio: None, openrgb: None, network: None,
+        Effects { grid: Grid::current(), started: Instant::now(), audio: None, network: None,
                   strip: crate::netlight::strip_order(crate::protocol::layout()).iter().map(|k| k.led).collect() }
     }
 }
 
 impl Effects {
     /// The animated base for this profile now, or None when it has no software effect (or
-    /// OpenRGB isn't reachable: then the per-key colours stay).
+    /// nothing is arriving over the network: then the per-key colours stay).
     pub fn frame(&mut self, p: &Profile, settings: &crate::store::Settings, base: &[(u8, [u8; 3])], now: Instant) -> Option<Frame> {
         if p.light.mode != "audio" {
             self.audio = None; // stops capturing
-        }
-        if p.light.mode != "openrgb" {
-            self.openrgb = None;
         }
         if p.light.mode != "network" {
             self.network = None; // closes the ports
@@ -210,17 +184,6 @@ impl Effects {
                 let bands = meter_bands(&self.grid);
                 let m = self.audio.get_or_insert_with(|| crate::audio::Meter::start(bands));
                 Some(meter(&self.grid, base, &m.levels(now)))
-            }
-            "openrgb" => {
-                let want = crate::openrgb::Source {
-                    host: settings.openrgb_host.clone(), port: settings.openrgb_port,
-                    controller: p.light.openrgb_controller.clone(), zone: p.light.openrgb_zone.clone(),
-                };
-                if self.openrgb.as_ref().map(|f| f.source() != &want).unwrap_or(true) {
-                    self.openrgb = Some(crate::openrgb::Feed::start(want));
-                }
-                let (colours, matrix) = self.openrgb.as_ref()?.latest()?;
-                Some(from_leds(&self.grid, base, &colours, matrix.as_ref()))
             }
             "network" => {
                 let want = crate::netlight::Config {
@@ -238,10 +201,9 @@ impl Effects {
         }
     }
 
-    /// Stop capturing audio, drop the OpenRGB connection and close the network ports.
+    /// Stop capturing audio and close the network ports.
     pub fn stop(&mut self) {
         self.audio = None;
-        self.openrgb = None;
         self.network = None;
     }
 }
@@ -302,18 +264,4 @@ mod tests {
         assert_eq!(meter_colour(4, 5), [255, 20, 0]);
     }
 
-    #[test]
-    fn openrgb_colours_spread_over_the_keys() {
-        let g = Grid::current();
-        let strip = [[255, 0, 0], [0, 0, 255]];
-        let f = from_leds(&g, &base(), &strip, None);
-        let led = |id: &str| crate::protocol::key_by_id(id).unwrap().led;
-        let col = |id: &str| f.iter().find(|(l, _)| *l == led(id)).unwrap().1;
-        assert_eq!((col("Esc"), col("Backspace")), ([255, 0, 0], [0, 0, 255]));
-        let m = crate::openrgb::Matrix { width: 2, height: 1, cells: vec![Some(1), None] };
-        let f = from_leds(&g, &base(), &strip, Some(&m));
-        let col = |id: &str| f.iter().find(|(l, _)| *l == led(id)).unwrap().1;
-        assert_eq!((col("Esc"), col("Backspace")), ([0, 0, 255], [20, 9, 5])); // a gap keeps the base
-        assert_eq!(from_leds(&g, &base(), &[], None), base());
-    }
 }

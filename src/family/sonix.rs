@@ -48,7 +48,7 @@ pub fn mode_id(name: &str) -> Option<u8> {
     match name {
         // Software effects run in KludgeKit's helper; the keyboard itself shows the per-key
         // colours underneath (and keeps them when the helper isn't running).
-        "custom" | "off" | "fire" | "audio" | "openrgb" | "network" => Some(MODE_PER_KEY),
+        "custom" | "off" | "fire" | "audio" | "network" => Some(MODE_PER_KEY),
         _ => MODES.iter().position(|m| m.0 == name).map(|i| i as u8 + 1),
     }
 }
@@ -59,7 +59,6 @@ pub fn mode_label(name: &str) -> String {
         "off" => "Off".into(),
         "fire" => "Fire".into(),
         "audio" => "Audio meter".into(),
-        "openrgb" => "OpenRGB".into(),
         "network" => "Network (DDP / E1.31)".into(),
         n => {
             let s = n.replace('-', " ");

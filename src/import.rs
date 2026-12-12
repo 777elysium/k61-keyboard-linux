@@ -24,7 +24,7 @@ use crate::store::{self, Profile, Store, WindowRule};
 
 const TOP_FIELDS: [&str; 3] = ["name", "match", "lighting"];
 const MATCH_FIELDS: [&str; 4] = ["window_class", "title_contains", "process", "steam_app_id"];
-const LIGHTING_FIELDS: [&str; 8] = ["mode", "base_color", "brightness", "speed", "direction", "reactive", "keys", "openrgb"];
+const LIGHTING_FIELDS: [&str; 7] = ["mode", "base_color", "brightness", "speed", "direction", "reactive", "keys"];
 const REACTIVE_FIELDS: [&str; 7] = ["enabled", "effect", "color", "fade_ms", "decay_ms", "cooldown_s", "cooldown_ms"];
 const KEY_REACTIVE_FIELDS: [&str; 4] = ["color", "style", "cooldown_s", "cooldown_ms"];
 
@@ -342,7 +342,7 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                             Some(m) => Some(m),
                             None => {
                                 let effects: Vec<&str> = protocol::MODES.iter().map(|m| m.0).collect();
-                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, fire, audio, openrgb, network, or a built-in effect: {}.",
+                                errs.push(format!("lighting.mode: \"{}\" isn't a mode. Use per_key, off, fire, audio, network, or a built-in effect: {}.",
                                                   name, effects.join(", ")));
                                 None
                             }
@@ -365,12 +365,6 @@ pub fn parse(text_in: &str) -> Result<Imported, String> {
                     }
                     if !crate::store::uses_per_key(m) && !keys.is_empty() {
                         notes.push(format!("The key colours are saved, but the \u{201c}{}\u{201d} effect doesn't show them; they show in per-key mode.", m));
-                    }
-                }
-                if let Some(o) = l.get("openrgb") {
-                    if fields(o, "lighting.openrgb", &["controller", "zone"], &mut errs) {
-                        p.light.openrgb_controller = o.get("controller").and_then(|v| text(v, "lighting.openrgb.controller", &mut errs)).unwrap_or("").into();
-                        p.light.openrgb_zone = o.get("zone").and_then(|v| text(v, "lighting.openrgb.zone", &mut errs)).unwrap_or("").into();
                     }
                 }
                 if let Some(v) = l.get("brightness") {
@@ -620,8 +614,7 @@ mod tests {
         assert!(parse(r#"{"name": "x", "lighting": {"mode": "off", "brightness": 7.5}}"#).unwrap_err().contains("whole number"));
         let fire = parse(r##"{"name": "x", "lighting": {"mode": "fire", "base_color": "#140905", "speed": 12}}"##).unwrap().profile;
         assert_eq!((fire.light.mode.as_str(), fire.per_key.len(), fire.light.speed), ("fire", 61, 12));
-        let o = parse(r##"{"name": "x", "lighting": {"mode": "openrgb", "base_color": "#000", "openrgb": {"controller": "LED Strip", "zone": "Front"}}}"##).unwrap().profile;
-        assert_eq!((o.light.openrgb_controller.as_str(), o.light.openrgb_zone.as_str()), ("LED Strip", "Front"));
+        assert!(parse(r##"{"name": "x", "lighting": {"mode": "openrgb", "base_color": "#000"}}"##).unwrap_err().contains("isn't a mode"));
         let ok = parse(r##"{"name": "x", "match": {"steam_app_id": 2694490, "process": ["a.exe", "b"]}, "lighting": {"mode": "Static", "base_color": "#ABC"}}"##).unwrap();
         assert_eq!(ok.profile.steam_ids, vec!["2694490"]);
         assert_eq!(ok.profile.processes, vec!["a.exe", "b"]);

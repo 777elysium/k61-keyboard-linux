@@ -768,7 +768,7 @@ fn showing_profile(st: &Store, wanted: &Profile) -> Profile {
 }
 
 /// The render loop: about 30 frames a second while anything moves. The base layer is the
-/// profile's own colours, or a software effect (Fire, Audio meter, OpenRGB: effects.rs) drawn
+/// profile's own colours, or a software effect (Fire, Audio meter, Network: effects.rs) drawn
 /// over them; reactive keys go on top. A frame is sent only when it differs from the last one,
 /// so with nothing moving there's no USB traffic. On shutdown (shutdown.rs) it finishes the
 /// frame in flight, sends one resting frame with the profile's colours, and lets go of the
