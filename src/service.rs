@@ -233,10 +233,8 @@ pub fn sync_with_settings(store: &Store) {
 /// Start Ship of Harkinian through `kludgekit soh launch`, which reads its hearts and magic.
 pub fn launch_soh(game: &str) -> Result<(), String> {
     let exe = self_command().ok_or("can't find the KludgeKit program")?;
-    if !std::path::Path::new(game).exists() {
-        return Err(format!("{} doesn't exist", game));
-    }
-    let child = std::process::Command::new(exe).args(["soh", "launch", game])
+    let game = crate::soh::resolve_game(game)?;
+    let child = std::process::Command::new(exe).arg("soh").arg("launch").arg(&game)
         .stdin(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
     reap(child);
     Ok(())
@@ -504,6 +502,10 @@ pub fn run() -> i32 {
     {
         let macros = macros.clone();
         spawn_restarting("macros", move || macro_thread(macros.clone()));
+    }
+    {
+        // a Ship of Harkinian started any way, when the helper is allowed to read it
+        spawn_restarting("ship of harkinian", crate::soh::watch_in_helper);
     }
     // The keyboard's nodes at the last look. When they change to a non-empty set (at login,
     // plugged in, or re-enumerated after sleep under new /dev/hidraw numbers) the whole profile is

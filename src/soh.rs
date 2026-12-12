@@ -157,11 +157,55 @@ fn status(msg: &str) {
     }
 }
 
+/// The game program for a path the user gave: the file itself, or the Ship of Harkinian
+/// AppImage (or soh.elf) inside a folder. It must be executable.
+pub fn resolve_game(path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::PathBuf::from(path.trim());
+    let file = if p.is_dir() {
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&p).map_err(|e| format!("{}: {}", p.display(), e))?
+            .flatten().map(|e| e.path())
+            .filter(|f| {
+                let n = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                f.is_file() && (n == "soh.elf" || (n.ends_with(".appimage") && (n.contains("soh") || n.contains("harkinian") || n.contains("ship"))))
+            }).collect();
+        found.sort();
+        found.into_iter().next().ok_or_else(|| format!("no Ship of Harkinian AppImage (or soh.elf) in {}. \
+            Enter the game file itself, e.g. {}/soh.appimage", p.display(), p.display()))?
+    } else if p.is_file() {
+        p
+    } else {
+        return Err(format!("{} doesn't exist", p.display()));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).map(|m| m.permissions().mode()).unwrap_or(0);
+        if mode & 0o111 == 0 {
+            return Err(format!("{} isn't allowed to run yet. In the file manager: right-click it \u{2192} Properties \u{2192} \
+                Permissions \u{2192} Allow executing as program (or run: chmod +x \"{}\").", file.display(), file.display()));
+        }
+    }
+    Ok(file)
+}
+
 pub const LAUNCH_HINT: &str = "Settings \u{2192} Game data \u{2192} Launch Ship of Harkinian, or `kludgekit soh launch /path/to/soh.appimage`";
 
 /// Read the game until it closes. With `launch`, start it first (and stop when it exits).
 pub fn run(launch: Option<Vec<String>>) -> i32 {
     let _ = std::fs::write(crate::store::config_dir().join("soh.log"), "");
+    let launch = match launch {
+        Some(mut cmd) if !cmd.is_empty() => match resolve_game(&cmd[0]) {
+            Ok(game) => {
+                cmd[0] = game.to_string_lossy().to_string();
+                Some(cmd)
+            }
+            Err(e) => {
+                status(&e);
+                return 1;
+            }
+        },
+        other => other,
+    };
     let mut child = match &launch {
         Some(cmd) if !cmd.is_empty() => match std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn() {
             Ok(c) => {
@@ -275,8 +319,101 @@ pub fn run(launch: Option<Vec<String>>) -> i32 {
     }
 }
 
+/// The helper's watcher: whenever a Ship of Harkinian is running and Linux lets the helper read
+/// it (CAP_SYS_PTRACE or ptrace_scope 0), show its data, however the game was started. Silent
+/// when it isn't allowed; games started through KludgeKit are read by their launcher instead.
+pub fn watch_in_helper() {
+    let me = std::process::id() as i32;
+    let mut said = false;
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        // a game whose launcher is a `kludgekit soh launch` is already being read
+        let Some((pid, _)) = procmem::find(PROGRAM).into_iter().find(|(pid, _)| !launched_by_kludgekit(*pid, me)) else { continue };
+        let Ok(mem) = Mem::open(pid) else {
+            if !said {
+                eprintln!("Ship of Harkinian is running, but the helper isn't allowed to read it (start it through KludgeKit, or see README)");
+                said = true;
+            }
+            continue;
+        };
+        said = false;
+        eprintln!("Ship of Harkinian: reading the running game (pid {})", pid);
+        follow(mem);
+    }
+}
+
+fn launched_by_kludgekit(pid: i32, helper: i32) -> bool {
+    let mut p = pid;
+    for _ in 0..16 {
+        let Some(pp) = procmem::parent(p) else { return false };
+        if pp <= 1 || pp == helper {
+            return false;
+        }
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", pp)).unwrap_or_default();
+        let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+        if args.len() >= 3 && args[1] == b"soh" && args[2] == b"launch" {
+            return true;
+        }
+        p = pp;
+    }
+    false
+}
+
+/// Read an opened game until it closes (used by the helper's watcher).
+fn follow(mem: Mem) {
+    let sender = crate::overlay::Sender::new(SOURCE);
+    let start = Instant::now();
+    let mut base: Option<u64> = None;
+    let mut last: Option<State> = None;
+    let mut flash: Option<Flash> = None;
+    let mut sent: Option<(Vec<Entry>, Instant)> = None;
+    let mut next_look = Instant::now();
+    loop {
+        let now = Instant::now();
+        if base.is_none() && now >= next_look {
+            next_look = now + Duration::from_secs(2);
+            match locate(&mem) {
+                Ok(b) => base = b,
+                Err(Error::Gone) => break,
+                Err(_) => {}
+            }
+        }
+        let mut state = None;
+        if let Some(b) = base {
+            let mut buf = [0u8; BLOCK];
+            match mem.read(b, &mut buf) {
+                Ok(()) => state = parse(&buf),
+                Err(Error::Gone) => break,
+                Err(_) => {}
+            }
+            if state.is_none() {
+                base = None;
+            }
+        }
+        if let (Some(s), Some(prev)) = (&state, &last) {
+            if s.capacity == prev.capacity && s.health != prev.health {
+                flash = Some(Flash(if s.health < prev.health { [255, 0, 0] } else { [0, 255, 80] }, now));
+            }
+        }
+        last = state.clone();
+        let layer = render(state.as_ref(), start.elapsed().as_secs_f32(), flash, now);
+        let changed = sent.as_ref().map(|(l, _)| l != &layer).unwrap_or(true);
+        let stale = sent.as_ref().map(|(_, t)| t.elapsed() > Duration::from_millis(500)).unwrap_or(true);
+        if (changed || stale) && (state.is_some() || sent.as_ref().map(|(l, _)| !l.is_empty()).unwrap_or(false)) {
+            sender.send(&layer);
+            sent = Some((layer, now));
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    sender.send(&[]);
+    eprintln!("Ship of Harkinian: the game closed");
+}
+
 /// A desktop shortcut that starts Ship of Harkinian through KludgeKit.
 pub fn write_shortcut(game: &str) -> Result<String, String> {
+    let game = resolve_game(game)?;
+    let game = game.to_string_lossy();
+    let game = game.as_ref();
     let exe = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok()).ok_or("can't find the KludgeKit program")?;
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("HOME isn't set")?;
@@ -354,6 +491,28 @@ mod tests {
         let dead = parse(&block(0, 48, 0, 0, 0)).unwrap();
         assert_eq!(render(Some(&dead), 0.0, None, Instant::now()).len(), crate::protocol::layout().len());
         assert!(render(None, 0.0, None, Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn finds_the_game_in_a_folder_and_checks_it_can_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kk-soh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("readme.txt"), "x").unwrap();
+        let game = dir.join("SoH-Ackbar-Linux.AppImage");
+        std::fs::write(&game, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = resolve_game(&dir.to_string_lossy()).unwrap_err();
+        assert!(e.contains("isn't allowed to run") && e.contains("chmod +x"), "{}", e);
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_game(&format!("{}/", dir.display())).unwrap(), game); // the folder, as typed
+        assert_eq!(resolve_game(&game.to_string_lossy()).unwrap(), game); // or the file
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(resolve_game(&empty.to_string_lossy()).unwrap_err().contains("no Ship of Harkinian"));
+        assert!(resolve_game("/no/such/file").unwrap_err().contains("doesn't exist"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

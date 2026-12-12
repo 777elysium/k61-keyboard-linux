@@ -202,7 +202,8 @@ Watcher purple; modded characters white), which also tints unlit slots.
 KludgeKit shows Link's hearts, magic and rupees from Ship of Harkinian (the native Linux port
 of Ocarina of Time):
 
-1. In **Settings → Game data**, enter the path to your `soh.appimage` (or `soh.elf`).
+1. In **Settings → Game data**, enter your Ship of Harkinian AppImage (or the folder it's in).
+   It has to be allowed to run (file manager: Properties → Permissions → Allow executing).
 2. Press **Launch Ship of Harkinian**, or **Add to app menu** for a "Ship of Harkinian
    (KludgeKit)" launcher entry. From a terminal: `kludgekit soh launch /path/to/soh.appimage`.
 3. Load a save. The helper has to be running.
@@ -217,10 +218,13 @@ The board flashes red when you're hurt and green when you heal, and pulses red w
 
 The game doesn't share this data, so KludgeKit reads it from the game's memory (read-only; it
 finds the save data by its "ZELDAZ" marker, so game updates don't need new addresses). Linux
-allows that when KludgeKit starts the game, which is why it's launched through KludgeKit. To
-attach to a game started some other way (`kludgekit soh watch`), KludgeKit needs permission:
-`sudo setcap cap_sys_ptrace=ep <kludgekit>` (redo after each update) or
-`sudo sysctl kernel.yama.ptrace_scope=0` (applies to every program). `~/.config/kludgekit/soh.log`
+allows that when KludgeKit starts the game, which is why it's launched through KludgeKit: on
+Bazzite and most distributions (`kernel.yama.ptrace_scope = 1`) a program may only read the
+memory of programs it started, so other apps can't read, say, your browser's. To start the game
+any way you like instead (Steam, its own shortcut), give KludgeKit permission once and the helper
+finds the running game by itself: `sudo setcap cap_sys_ptrace=ep <the kludgekit program>` (redo
+after each update, since a new file loses it) or `sudo sysctl kernel.yama.ptrace_scope=0`
+(every program, until reboot). `~/.config/kludgekit/soh.log`
 says what it's doing.
 
 Other connectors can use the same layer: send per-key colours to UDP `127.0.0.1:47663` (format

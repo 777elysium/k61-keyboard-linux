@@ -1961,7 +1961,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Ship of Harkinian: start it from here (or from the app-menu entry below) and the number keys show your \
             hearts, the A row your magic and the Z row your rupees. KludgeKit reads them from the running game, which Linux allows \
-            when KludgeKit starts it.").small().color(Color32::GRAY));
+            when KludgeKit starts it (to start it any other way, see the README: the helper then finds it by itself).").small().color(Color32::GRAY));
         ui.horizontal(|ui| {
             ui.label("Game");
             let r = ui.add(egui::TextEdit::singleline(&mut self.store.settings.soh_path).desired_width(300.0)
