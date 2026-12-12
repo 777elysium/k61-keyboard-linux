@@ -560,7 +560,9 @@ fn follow(mem: Mem) {
         }
         std::thread::sleep(Duration::from_millis(33));
     }
-    sender.send(&[]);
+    if sent.map(|(l, _)| !l.is_empty()).unwrap_or(false) {
+        sender.send(&[]); // clear what we showed
+    }
     eprintln!("Ship of Harkinian: the game closed");
 }
 

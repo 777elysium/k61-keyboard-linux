@@ -38,6 +38,9 @@ Usage:
   kludgekit soh launch GAME [ARGS]    start Ship of Harkinian and show hearts, magic and rupees
   kludgekit soh watch                read a Ship of Harkinian that's already running (needs permission)
   kludgekit soh doctor               check each step and say where reading the game stops
+  kludgekit re4 watch                show Resident Evil 4 (bio4.exe) health from the running game (the helper does this by itself)
+  kludgekit re4 doctor               check each step of reading Resident Evil 4
+  kludgekit re4 preview HP MAX [ASHLEY_HP ASHLEY_MAX]   print the keys for a health value
   kludgekit soh shortcut GAME        add a Ship of Harkinian (KludgeKit) app-menu entry
   kludgekit net-test [--e131] [--to HOST:PORT] [--universe N] [--seconds S]
                                      send a test rainbow to the network lighting receiver
@@ -434,6 +437,26 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 Err(e) => fail(e),
             },
             _ => fail("use: kludgekit soh launch /path/to/soh.appimage | kludgekit soh watch | kludgekit soh shortcut /path/to/soh.appimage".into()),
+        },
+        "re4" => match words.get(1).map(|s| s.as_str()) {
+            Some("watch") => crate::re4::watch(),
+            Some("doctor") => crate::re4::doctor(),
+            Some("preview") => {
+                let n = |i: usize, d: i64| words.get(i).and_then(|v| v.parse::<i64>().ok()).unwrap_or(d);
+                let s = crate::re4::State {
+                    hp: n(2, 1200) as i16, hp_max: n(3, 1200) as i16,
+                    ashley: (words.len() > 5).then(|| (n(4, 0) as i16, n(5, 1) as i16)), character: 0, pesetas: 0,
+                };
+                let layer = crate::re4::render(Some(&s), 0.0, None, std::time::Instant::now(), true);
+                for k in protocol::layout() {
+                    match layer.iter().rev().find(|(l, _, _)| *l == k.led) {
+                        Some((_, c, a)) => println!("{} {} {:.2}", k.id, store::color_hex(*c), a),
+                        None => println!("{} -", k.id),
+                    }
+                }
+                0
+            }
+            _ => fail("use: kludgekit re4 watch | kludgekit re4 doctor | kludgekit re4 preview HP MAX".into()),
         },
         "net-test" => {
             let st = Store::load();

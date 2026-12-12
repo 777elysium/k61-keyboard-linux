@@ -88,28 +88,35 @@ pub fn data_regions(pid: i32) -> Result<Vec<Region>, Error> {
 
 /// Every writable mapping, with its path (for diagnosis).
 pub fn all_writable(pid: i32) -> Result<Vec<(Region, String)>, Error> {
+    Ok(mappings(pid)?.into_iter().filter(|(_, p, _)| p.starts_with("rw")).map(|(r, _, path)| (r, path)).collect())
+}
+
+/// Every mapping: region, permissions ("r-xp"…) and path (may contain spaces).
+pub fn mappings(pid: i32) -> Result<Vec<(Region, String, String)>, Error> {
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", pid)).map_err(io_err)?;
-    Ok(maps.lines().filter_map(|line| {
-        let mut f = line.split_whitespace();
-        let (range, perms) = (f.next()?, f.next()?);
-        let path = f.nth(3).unwrap_or("").to_string();
-        let (a, b) = range.split_once('-')?;
-        if !perms.starts_with("rw") {
-            return None;
-        }
-        Some((Region { start: u64::from_str_radix(a, 16).ok()?, end: u64::from_str_radix(b, 16).ok()? }, path))
-    }).collect())
+    Ok(maps.lines().filter_map(maps_line).map(|(start, end, perms, path)| (Region { start, end }, perms.to_string(), path.to_string())).collect())
+}
+
+/// One /proc/<pid>/maps line: start, end, permissions, path (everything after the inode, so
+/// paths with spaces, like Steam's "Resident Evil 4" folder, stay whole).
+pub fn maps_line(line: &str) -> Option<(u64, u64, &str, &str)> {
+    let mut rest = line;
+    let mut fields = [""; 5];
+    for f in fields.iter_mut() {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        *f = &rest[..end];
+        rest = &rest[end..];
+    }
+    let (a, b) = fields[0].split_once('-')?;
+    Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?, fields[1], rest.trim()))
 }
 
 pub fn parse_maps(maps: &str, exe: &str) -> Vec<Region> {
     let mut out: Vec<Region> = Vec::new();
     let mut last_end: Option<u64> = None;
     for line in maps.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-        let path = f.nth(3).unwrap_or("");
-        let Some((a, b)) = range.split_once('-') else { continue };
-        let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else { continue };
+        let Some((start, end, perms, path)) = maps_line(line) else { continue };
         let rw = perms.starts_with("rw");
         if path == exe {
             if rw {
@@ -211,6 +218,17 @@ mod tests {
 7f0000100000-7f0000200000 rw-p 00000000 08:01 99 /usr/lib/libc.so.6";
         let r = parse_maps(maps, "/tmp/.mount_soh/usr/bin/soh.elf");
         assert_eq!(r, vec![Region { start: 0x55d0a0900000, end: 0x55d0a0a00000 }, Region { start: 0x55d0a0a00000, end: 0x55d0a1a00000 }]);
+    }
+
+    #[test]
+    fn keeps_paths_with_spaces() {
+        let line = "00400000-00401000 r--p 00000000 00:2a 77      /home/c/.local/share/Steam/steamapps/common/Resident Evil 4/Bin32/bio4.exe";
+        let (a, b, perms, path) = maps_line(line).unwrap();
+        assert_eq!((a, b, perms), (0x400000, 0x401000, "r--p"));
+        assert!(path.ends_with("Resident Evil 4/Bin32/bio4.exe"));
+        let maps = "1000-2000 rw-p 0 00:2a 5 /home/c/kludgekit (2)/soh.elf\n2000-3000 rw-p 0 00:00 0";
+        assert_eq!(parse_maps(maps, "/home/c/kludgekit (2)/soh.elf").len(), 2);
+        assert_eq!(maps_line("5000-6000 rw-p 00000000 00:00 0").unwrap().3, "");
     }
 
     #[test]

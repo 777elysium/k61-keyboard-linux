@@ -1934,6 +1934,18 @@ impl App {
                 .on_hover_text(full);
         });
 
+        ui.add_space(8.0);
+        ui.label(RichText::new("Resident Evil 4 (2005, Steam): Leon's health on the number row in the game's colours (green, orange, \
+            red), Ashley's on the Q row while she's with you, the character's colour on Esc and Backspace. Found automatically while \
+            the game runs, however you start it (needs the permission above). Link a profile to bio4.exe on the Game tab to switch \
+            to it automatically.").small().color(Color32::GRAY));
+        let status = std::fs::read_to_string(kstore::config_dir().join("re4.log")).ok()
+            .and_then(|t| t.lines().last().map(String::from));
+        let full = status.unwrap_or_else(|| "Not seen yet".into());
+        let short = if full.chars().count() > 90 { format!("{}\u{2026}", full.chars().take(88).collect::<String>()) } else { full.clone() };
+        ui.label(RichText::new(format!("Last: {}", short)).small().color(if full.contains("isn't allowed") || full.contains("couldn't") { WARN } else { Color32::GRAY }))
+            .on_hover_text(full);
+
         ui.add_space(16.0);
         ui.label(RichText::new("Test a layout").strong());
         ui.add_space(4.0);

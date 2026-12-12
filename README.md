@@ -225,6 +225,28 @@ so other apps can't read, say, your browser's memory. Two ways to work with that
 `kludgekit soh doctor` checks every step (permission, process, save data, helper) while the game
 runs; `~/.config/kludgekit/soh.log` says what it's doing.
 
+## Resident Evil 4 (2005)
+
+The Steam release (`bio4.exe`, running under Proton) shows on the keyboard while you play, however
+you start it. KludgeKit never launches it:
+
+| Keys | Show |
+| --- | --- |
+| 1–0 | Leon's health in the game's colours: green above half, orange down to a quarter, red (pulsing) below |
+| Q–P | Ashley's health, while she's with you |
+| Space | Leon's health colour |
+| Esc, -, =, Backspace | who you're playing: Leon blue, Ashley orange, Ada red, HUNK grey, Krauser olive, Wesker gold |
+
+The board flashes red when you're hurt and green when you heal, and pulses red when you die. On
+the title screen and in menus the keyboard shows your profile as usual. Link a profile to `bio4.exe`
+on the Game tab to switch to it while you play.
+
+The game data is read from the game's memory, like Ship of Harkinian above, so it needs
+**Settings → Game data → Allow KludgeKit to read games** once (Steam starts the game, not KludgeKit).
+KludgeKit finds the game's data through its code (the patterns re4_tweaks uses), not fixed
+addresses. `kludgekit re4 doctor` checks each step while the game runs;
+`~/.config/kludgekit/re4.log` says what the helper is doing.
+
 Other connectors can use the same layer: send per-key colours to UDP `127.0.0.1:47663` (format
 in `src/overlay.rs`).
 

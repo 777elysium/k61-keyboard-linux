@@ -520,6 +520,7 @@ pub fn run() -> i32 {
     {
         // a Ship of Harkinian started any way, when the helper is allowed to read it
         spawn_restarting("ship of harkinian", crate::soh::watch_in_helper);
+        spawn_restarting("resident evil 4", crate::re4::watch_in_helper);
     }
     // The keyboard's nodes at the last look. When they change to a non-empty set (at login,
     // plugged in, or re-enumerated after sleep under new /dev/hidraw numbers) the whole profile is

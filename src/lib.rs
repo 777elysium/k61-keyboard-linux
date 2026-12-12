@@ -22,6 +22,7 @@ pub mod procmem;
 pub mod perm;
 pub mod presets;
 pub mod protocol;
+pub mod re4;
 pub mod reactive;
 pub mod report;
 pub mod service;
