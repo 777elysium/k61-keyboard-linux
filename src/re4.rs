@@ -60,18 +60,49 @@ fn scan(mem: &Mem, regions: &[Region], pat: &[Option<u8>]) -> Vec<u64> {
     hits
 }
 
-/// The game's code: the mappings of bio4.exe itself, or (if Wine copied it into anonymous memory)
-/// executable anonymous memory in the 32-bit range.
+/// SizeOfImage from a PE header (the first page of bio4.exe), if it is one.
+pub fn pe_image_size(h: &[u8]) -> Option<u64> {
+    if h.len() < 0x40 || &h[..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(h[0x3C..0x40].try_into().ok()?) as usize;
+    let at = pe + 24 + 56; // signature + file header, then SizeOfImage in the optional header
+    if h.len() < at + 4 || &h[pe..pe + 4] != b"PE\0\0" {
+        return None;
+    }
+    let size = u32::from_le_bytes(h[at..at + 4].try_into().ok()?) as u64;
+    (size > 0 && size <= 0x1000_0000).then_some(size)
+}
+
+/// The game's code. Wine maps only part of bio4.exe from the file (its header) and loads the rest
+/// into plain memory, so this is every readable mapping inside the program's image, from where
+/// its header is mapped to the size the header gives. Without a header: the mappings of
+/// bio4.exe, or executable anonymous memory in the 32-bit range.
 pub fn code_regions(pid: i32) -> Result<Vec<Region>, Error> {
     let maps = procmem::mappings(pid)?;
     let own: Vec<Region> = maps.iter()
         .filter(|(_, perms, path)| perms.starts_with('r') && path.to_lowercase().ends_with(PROGRAM))
         .map(|(r, _, _)| *r).collect();
+    if let Ok(mem) = Mem::open(pid) {
+        for r in &own {
+            let mut h = [0u8; 0x400];
+            if mem.read(r.start, &mut h).is_err() {
+                continue;
+            }
+            if let Some(size) = pe_image_size(&h) {
+                let (lo, hi) = (r.start, r.start + size);
+                return Ok(maps.iter()
+                    .filter(|(m, perms, _)| perms.starts_with('r') && m.end > lo && m.start < hi)
+                    .map(|(m, _, _)| Region { start: m.start.max(lo), end: m.end.min(hi) })
+                    .collect());
+            }
+        }
+    }
     if !own.is_empty() {
         return Ok(own);
     }
     Ok(maps.iter()
-        .filter(|(r, perms, path)| perms.starts_with("r-x") && path.is_empty() && r.end <= 0x1_0000_0000)
+        .filter(|(r, perms, path)| perms.starts_with('r') && perms.contains('x') && path.is_empty() && r.end <= 0x1_0000_0000)
         .map(|(r, _, _)| *r).collect())
 }
 
@@ -405,7 +436,12 @@ pub fn doctor() -> i32 {
         let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
         let named = procmem::mappings(pid).unwrap_or_default().iter().any(|(_, _, p)| p.to_lowercase().ends_with(PROGRAM));
         println!("  game code: {} regions, {} KB ({})", regions.len(), size / 1024,
-            if named { "mapped from bio4.exe" } else { "anonymous memory" });
+            if named { "bio4.exe's image" } else { "anonymous memory" });
+        for r in regions.iter().take(12) {
+            let m = procmem::mappings(pid).unwrap_or_default();
+            let what = m.iter().find(|(x, _, _)| x.start <= r.start && r.start < x.end).map(|(_, p, path)| format!("{} {}", p, path)).unwrap_or_default();
+            println!("    {:#x}-{:#x} {}", r.start, r.end, what);
+        }
         for (name, code) in [("game data", PG_CODE), ("player", PL_CODE), ("Ashley", AS_CODE)] {
             let hits = scan(&mem, &regions, &pattern(code));
             println!("  {} code: {} match(es) {:x?}", name, hits.len(), hits.iter().take(4).collect::<Vec<_>>());
@@ -449,6 +485,19 @@ mod tests {
         b[0x1A..0x1C].copy_from_slice(&sub_max.to_le_bytes());
         b[0x28] = who;
         b
+    }
+
+    #[test]
+    fn pe_header_size() {
+        let mut h = vec![0u8; 0x400];
+        h[..2].copy_from_slice(b"MZ");
+        h[0x3C..0x40].copy_from_slice(&0x100u32.to_le_bytes());
+        h[0x100..0x104].copy_from_slice(b"PE\0\0");
+        h[0x100 + 80..0x100 + 84].copy_from_slice(&0x0123_4000u32.to_le_bytes());
+        assert_eq!(pe_image_size(&h), Some(0x0123_4000));
+        h[0x100] = b'X';
+        assert_eq!(pe_image_size(&h), None);
+        assert_eq!(pe_image_size(b"\x7fELF"), None);
     }
 
     #[test]
