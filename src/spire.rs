@@ -14,6 +14,8 @@
 //! - Z–/ row: incoming damage this turn. Pulsing red if it's more than your block, steady blue
 //!   if your block covers it.
 //! - Bottom row: orange in an elite fight, pulsing purple against a boss.
+//! - Esc, -, = and Backspace: the character's colour (Ironclad red, Silent green, Defect blue,
+//!   Watcher purple), which also tints unlit slots.
 //! - The whole board flashes red when you lose HP and green when you heal; at the end of a run
 //!   it glows gold for a win or pulses red for a loss.
 //!
@@ -59,6 +61,20 @@ pub struct State {
     pub boss: bool,
     /// Some(true) won, Some(false) lost, on the game-over screen.
     pub game_over: Option<bool>,
+    /// The character ("IRONCLAD", "THE_SILENT", "DEFECT", "WATCHER", or a modded one).
+    pub class: String,
+}
+
+/// Each character's colour, shown on the keys the game data doesn't otherwise use (Esc, -, =,
+/// Backspace) and as a tint on unlit slots. Modded characters get a neutral white.
+pub fn character_colour(class: &str) -> [u8; 3] {
+    match class {
+        "IRONCLAD" => [200, 25, 15],
+        "THE_SILENT" => [30, 190, 70],
+        "DEFECT" => [40, 130, 255],
+        "WATCHER" => [160, 60, 235],
+        _ => [200, 200, 200],
+    }
 }
 
 fn int(v: Option<&Json>) -> i64 {
@@ -75,6 +91,7 @@ pub fn parse(line: &str) -> Option<State> {
     let Some(g) = j.get("game_state") else { return Some(s) };
     s.hp = int(g.get("current_hp"));
     s.max_hp = int(g.get("max_hp"));
+    s.class = g.get("class").and_then(|v| v.str()).unwrap_or("").to_string();
     let room = g.get("room_type").and_then(|v| v.str()).unwrap_or("");
     let phase = g.get("room_phase").and_then(|v| v.str()).unwrap_or("");
     if g.get("screen_type").and_then(|v| v.str()) == Some("GAME_OVER") {
@@ -155,6 +172,9 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
     if !s.in_game {
         return Vec::new();
     }
+    let accent = character_colour(&s.class);
+    // unlit slots carry a hint of the character's colour
+    let dark = mix(DARK, accent, 0.08);
     if let Some(won) = s.game_over {
         let c = if won { GOLD } else { [220, 0, 0] };
         let a = if won { 0.85 } else { 0.35 + 0.5 * pulse(2.5) };
@@ -162,6 +182,10 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
             put(k.id, c, a);
         }
         return out;
+    }
+    // the character's colour on the keys nothing else uses
+    for id in ["Esc", "Minus", "Equal", "Backspace"] {
+        put(id, accent, 0.9);
     }
     // HP along the Tab row
     let hp_row = ["Tab", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "LBracket", "RBracket", "Backslash"];
@@ -194,7 +218,7 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
                     };
                     put(id, if card.playable { c } else { scale(c, 0.15) }, 1.0);
                 }
-                None => put(id, DARK, 0.9),
+                None => put(id, dark, 0.9),
             }
         }
         // energy along the home row, block on Caps and Enter
@@ -203,14 +227,14 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
             if (i as i64) < s.energy {
                 put(id, ENERGY, 1.0);
             } else {
-                put(id, DARK, 0.85);
+                put(id, dark, 0.85);
             }
         }
         for id in ["Caps", "Enter"] {
             if s.block > 0 {
                 put(id, SHIELD, 0.95);
             } else {
-                put(id, DARK, 0.85);
+                put(id, dark, 0.85);
             }
         }
         // incoming damage along the Z row
@@ -234,7 +258,12 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
             }
         }
     }
-    // a flash over everything, fading out
+    add_flash(&mut out, flash, now);
+    out
+}
+
+/// A whole-board flash over a layer, fading out over FLASH.
+pub fn add_flash(out: &mut Vec<Entry>, flash: Option<Flash>, now: Instant) {
     if let Some(Flash(c, at)) = flash {
         let age = now.saturating_duration_since(at).as_secs_f32() / FLASH.as_secs_f32();
         if age < 1.0 {
@@ -247,7 +276,6 @@ pub fn render(s: &State, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entr
             }
         }
     }
-    out
 }
 
 /// Where CommunicationMod reads its settings (and the Steam Flatpak's copy, if that's used).
@@ -444,18 +472,25 @@ pub mod tests {
         assert_eq!(colour(&l, "1").unwrap().0, ATTACK);
         assert_eq!(colour(&l, "2").unwrap().0, SKILL);
         assert_eq!(colour(&l, "3").unwrap().0, scale(POWER, 0.15)); // can't afford it
-        assert_eq!(colour(&l, "5").unwrap().0, DARK); // no fifth card
+        let dark = mix(DARK, character_colour("IRONCLAD"), 0.08);
+        assert_eq!(colour(&l, "5").unwrap().0, dark); // no fifth card, tinted for the Ironclad
         assert_eq!(colour(&l, "A").unwrap().0, ENERGY);
         assert_eq!(colour(&l, "S").unwrap().0, ENERGY);
-        assert_eq!(colour(&l, "D").unwrap().0, DARK); // 2 energy
+        assert_eq!(colour(&l, "D").unwrap().0, dark); // 2 energy
         assert_eq!(colour(&l, "Caps").unwrap().0, SHIELD); // block
         assert_eq!(colour(&l, "Z").unwrap().0, [255, 0, 0]); // 20 incoming > 5 block
         assert_eq!(colour(&l, "Space").unwrap().0, [255, 110, 0]); // elite
         // HP 40/80: half the Tab row is lit
         let lit = ["Tab", "Q", "W", "E", "R", "T", "Y"].iter().all(|id| colour(&l, id).unwrap().0 != [30, 0, 0]);
         assert!(lit && colour(&l, "Backslash").unwrap().0 == [30, 0, 0]);
-        // Esc, Backspace and friends are left to the profile
-        assert!(colour(&l, "Esc").is_none() && colour(&l, "Backspace").is_none());
+        // Esc, -, = and Backspace show the character's colour
+        assert_eq!(colour(&l, "Esc").unwrap().0, character_colour("IRONCLAD"));
+        assert_eq!(colour(&l, "Backspace").unwrap().0, character_colour("IRONCLAD"));
+        let mut watcher = s.clone();
+        watcher.class = "WATCHER".into();
+        assert_eq!(colour(&render(&watcher, 0.0, None, Instant::now()), "Esc").unwrap().0, [160, 60, 235]);
+        watcher.class = "MOD_CHARACTER".into();
+        assert_eq!(colour(&render(&watcher, 0.0, None, Instant::now()), "Esc").unwrap().0, [200, 200, 200]);
     }
 
     #[test]
@@ -485,7 +520,7 @@ pub mod tests {
         let flashed = render(&s, 0.0, Some(Flash([255, 0, 0], now)), now);
         assert!(colour(&flashed, "Esc").unwrap().1 > 0.5); // even keys the layer leaves alone
         let later = render(&s, 0.0, Some(Flash([255, 0, 0], now)), now + Duration::from_secs(1));
-        assert!(colour(&later, "Esc").is_none()); // gone after the flash
+        assert_eq!(colour(&later, "Esc").unwrap().0, character_colour("IRONCLAD")); // back after the flash
     }
 
     #[test]

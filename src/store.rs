@@ -661,6 +661,8 @@ pub struct Settings {
     pub e131_universe: u16,
     /// Show game data from connectors (Slay the Spire) on the keys.
     pub game_data: bool,
+    /// Ship of Harkinian's program (AppImage), for Launch Ship of Harkinian.
+    pub soh_path: String,
 }
 
 pub const OPENRGB_HOST: &str = "127.0.0.1";
@@ -676,7 +678,8 @@ impl Default for Settings {
         Settings { active: "default".into(), idle: Idle::default(), auto_switch: false, tray: true, start_at_login: true,
                    switch_on_focus: is_kde(), openrgb_host: OPENRGB_HOST.into(), openrgb_port: OPENRGB_PORT,
                    net_bind: crate::netlight::BIND.into(), ddp_port: crate::netlight::DDP_PORT,
-                   e131_port: crate::netlight::E131_PORT, e131_universe: 1, game_data: true }
+                   e131_port: crate::netlight::E131_PORT, e131_universe: 1, game_data: true,
+                   soh_path: String::new() }
     }
 }
 
@@ -721,6 +724,7 @@ impl Store {
                 None => is_kde(),
             };
             settings.game_data = j.get("game_data").and_then(|v| v.boolean()).unwrap_or(true);
+            settings.soh_path = j.get("soh_path").and_then(|v| v.str()).unwrap_or("").to_string();
             if let Some(n) = j.get("network") {
                 settings.net_bind = n.get("bind").and_then(|v| v.str()).map(str::trim).filter(|h| !h.is_empty())
                     .unwrap_or(crate::netlight::BIND).to_string();
@@ -825,6 +829,7 @@ impl Store {
             ("switch_on", json::s(if s.switch_on_focus { "focused" } else { "running" })),
             ("openrgb", json::obj(vec![("host", json::s(&s.openrgb_host)), ("port", json::n(s.openrgb_port as i64))])),
             ("game_data", Json::Bool(s.game_data)),
+            ("soh_path", json::s(&s.soh_path)),
             ("network", json::obj(vec![("bind", json::s(&s.net_bind)), ("ddp_port", json::n(s.ddp_port as i64)),
                                        ("e131_port", json::n(s.e131_port as i64)), ("universe", json::n(s.e131_universe as i64))])),
         ]);

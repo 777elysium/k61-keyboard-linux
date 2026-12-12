@@ -230,6 +230,18 @@ pub fn sync_with_settings(store: &Store) {
     } // otherwise it notices the setting and exits by itself
 }
 
+/// Start Ship of Harkinian through `kludgekit soh launch`, which reads its hearts and magic.
+pub fn launch_soh(game: &str) -> Result<(), String> {
+    let exe = self_command().ok_or("can't find the KludgeKit program")?;
+    if !std::path::Path::new(game).exists() {
+        return Err(format!("{} doesn't exist", game));
+    }
+    let child = std::process::Command::new(exe).args(["soh", "launch", game])
+        .stdin(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    reap(child);
+    Ok(())
+}
+
 /// Open a simulation window for a layout (no keyboard is touched; see store::simulating).
 pub fn open_simulation(layout_id: &str) -> Result<(), String> {
     let exe = self_command().ok_or("can't find the KludgeKit program")?;

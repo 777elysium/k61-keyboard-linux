@@ -1958,6 +1958,42 @@ impl App {
             }).small().color(Color32::GRAY));
         });
 
+        ui.add_space(8.0);
+        ui.label(RichText::new("Ship of Harkinian: start it from here (or from the app-menu entry below) and the number keys show your \
+            hearts, the A row your magic and the Z row your rupees. KludgeKit reads them from the running game, which Linux allows \
+            when KludgeKit starts it.").small().color(Color32::GRAY));
+        ui.horizontal(|ui| {
+            ui.label("Game");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.store.settings.soh_path).desired_width(300.0)
+                .hint_text("/path/to/soh.appimage"));
+            if r.lost_focus() {
+                self.save();
+            }
+        });
+        ui.horizontal(|ui| {
+            let path = self.store.settings.soh_path.trim().to_string();
+            if ui.add_enabled(!path.is_empty(), egui::Button::new("Launch Ship of Harkinian")).clicked() {
+                self.save();
+                match service::launch_soh(&path) {
+                    Ok(()) => self.say("Starting Ship of Harkinian\u{2026} its hearts, magic and rupees show once a save is loaded.", false),
+                    Err(e) => self.say(format!("Couldn't start Ship of Harkinian: {}", e), true),
+                }
+            }
+            if ui.add_enabled(!path.is_empty(), egui::Button::new("Add to app menu")).on_hover_text("Adds \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app launcher").clicked() {
+                self.save();
+                match kludgekit::soh::write_shortcut(&path) {
+                    Ok(p) => self.say(format!("Added \u{201c}Ship of Harkinian (KludgeKit)\u{201d} to your app menu ({}).", p), false),
+                    Err(e) => self.say(format!("Couldn't add the shortcut: {}", e), true),
+                }
+            }
+            let status = std::fs::read_to_string(kstore::config_dir().join("soh.log")).ok()
+                .and_then(|t| t.lines().last().map(String::from));
+            let full = status.unwrap_or_else(|| "Not started yet".into());
+            let short = if full.chars().count() > 90 { format!("{}\u{2026}", full.chars().take(88).collect::<String>()) } else { full.clone() };
+            ui.label(RichText::new(format!("Last: {}", short)).small().color(if full.contains("won't let") { WARN } else { Color32::GRAY }))
+                .on_hover_text(full);
+        });
+
         ui.add_space(16.0);
         ui.label(RichText::new("Test a layout").strong());
         ui.add_space(4.0);

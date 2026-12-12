@@ -35,6 +35,9 @@ Usage:
   kludgekit report                   details of every RK keyboard, for bug reports (read-only)
   kludgekit frame-test [--color RRGGBB]  test: send ONE per-key frame (for reactive effects research)
   kludgekit spire setup              make CommunicationMod (Slay the Spire mod) start KludgeKit
+  kludgekit soh launch GAME [ARGS]    start Ship of Harkinian and show hearts, magic and rupees
+  kludgekit soh watch                read a Ship of Harkinian that's already running (needs permission)
+  kludgekit soh shortcut GAME        add a Ship of Harkinian (KludgeKit) app-menu entry
   kludgekit net-test [--e131] [--to HOST:PORT] [--universe N] [--seconds S]
                                      send a test rainbow to the network lighting receiver
   kludgekit layouts                  keyboard models and where to add layout files
@@ -400,6 +403,34 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 0
             }
             Some(other) => fail(format!("'spire {}': use 'kludgekit spire setup'", other)),
+        },
+        "soh" => match words.get(1).map(|s| s.as_str()) {
+            Some("launch") if words.len() > 2 => crate::soh::run(Some(words[2..].to_vec())),
+            Some("watch") => crate::soh::run(None),
+            Some("preview") => {
+                // kludgekit soh preview HEALTH CAPACITY [MAGIC_LEVEL MAGIC RUPEES] (sixteenths of a heart)
+                let n = |i: usize, d: i64| words.get(i).and_then(|v| v.parse::<i64>().ok()).unwrap_or(d);
+                let s = crate::soh::State {
+                    health: n(2, 48) as i16, capacity: n(3, 48) as i16, magic_level: n(4, 0) as i8,
+                    magic: n(5, 0) as i8, rupees: n(6, 0) as i16, child: false, double_defense: false,
+                };
+                let layer = crate::soh::render(Some(&s), 0.0, None, std::time::Instant::now());
+                for k in protocol::layout() {
+                    match layer.iter().rev().find(|(l, _, _)| *l == k.led) {
+                        Some((_, c, a)) => println!("{} {} {:.2}", k.id, store::color_hex(*c), a),
+                        None => println!("{} -", k.id),
+                    }
+                }
+                0
+            }
+            Some("shortcut") if words.len() > 2 => match crate::soh::write_shortcut(&words[2..].join(" ")) {
+                Ok(p) => {
+                    println!("Added \"Ship of Harkinian (KludgeKit)\" to your app menu ({}).", p);
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            _ => fail("use: kludgekit soh launch /path/to/soh.appimage | kludgekit soh watch | kludgekit soh shortcut /path/to/soh.appimage".into()),
         },
         "net-test" => {
             let st = Store::load();
