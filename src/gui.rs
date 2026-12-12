@@ -1869,9 +1869,39 @@ impl App {
         });
 
         ui.add_space(8.0);
-        ui.label(RichText::new("Ship of Harkinian: start it from here (or from the app-menu entry below) and the number keys show your \
-            hearts, the A row your magic and the Z row your rupees. KludgeKit reads them from the running game, which Linux allows \
-            when KludgeKit starts it (to start it any other way, see the README: the helper then finds it by itself).").small().color(Color32::GRAY));
+        ui.label(RichText::new("Ship of Harkinian: hearts on the number and Q rows, magic on the A row, rupees on the Z row, your tunic \
+            on Space and the time of day on the bottom row. KludgeKit reads them from the running game. Link a profile to soh.elf on \
+            the Game tab to switch to it automatically.").small().color(Color32::GRAY));
+        if kludgekit::perm::game_read_allowed() {
+            ui.label(RichText::new("\u{2713} KludgeKit can read games however you start them (Steam, a shortcut, a terminal).")
+                .small().color(Color32::from_rgb(74, 222, 128)));
+        } else {
+            ui.label(RichText::new("Linux only lets a program read games it started itself (kernel.yama.ptrace_scope = 1), so right now \
+                Ship of Harkinian has to be started from here. Allow it once to have KludgeKit find the game however you start it:")
+                .small().color(WARN));
+            ui.horizontal(|ui| {
+                if ui.button("Allow KludgeKit to read games").on_hover_text(
+                    "Gives only this KludgeKit program the permission (setcap cap_sys_ptrace). Asks for your password. \
+                     Needed again after you replace KludgeKit with a new build.").clicked()
+                {
+                    let (ok, msg) = kludgekit::perm::grant_game_read();
+                    if ok {
+                        service::restart_helper();
+                    }
+                    self.say(msg, !ok);
+                }
+                if ui.button("Allow for all programs").on_hover_text(
+                    "Turns the restriction off for every program, also after reboots (kernel.yama.ptrace_scope = 0). \
+                     Survives KludgeKit updates, but any program could then read others' memory.").clicked()
+                {
+                    let (ok, msg) = kludgekit::perm::allow_all_ptrace();
+                    if ok {
+                        service::restart_helper();
+                    }
+                    self.say(msg, !ok);
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Game");
             let r = ui.add(egui::TextEdit::singleline(&mut self.store.settings.soh_path).desired_width(300.0)

@@ -41,6 +41,10 @@ pub struct State {
     pub rupees: i16,
     pub child: bool,
     pub double_defense: bool,
+    /// 1 Kokiri, 2 Goron, 3 Zora (from the equipment, when it reads sensibly).
+    pub tunic: Option<u8>,
+    /// The time of day: 0 midnight, 0x4000 6 am, 0x8000 noon, 0xC000 6 pm.
+    pub day_time: u16,
 }
 
 /// Why a block isn't a loaded save (for `kludgekit soh doctor`).
@@ -85,6 +89,9 @@ pub fn parse(b: &[u8]) -> Option<State> {
         rupees: i16_at(0x34),
         child: i32_at(0x04) == 1,
         double_defense: b[0x3D] != 0,
+        // equips.equipment (ItemEquips is 0x12 bytes in Ship of Harkinian): tunic in bits 8-11
+        tunic: (b.len() >= EQUIP_AT + 2).then(|| ((u16_at(EQUIP_AT) >> 8) & 0xF) as u8).filter(|t| (1..=3).contains(t)),
+        day_time: u16_at(0x0C),
     };
     let age = i32_at(0x04);
     let sane = (0x30..=0x140).contains(&s.capacity) && s.capacity % 0x10 == 0
@@ -115,8 +122,16 @@ pub fn wallet_for(rupees: i16) -> i16 {
     [99, 200, 500, 999].into_iter().find(|w| rupees <= *w).unwrap_or(9999)
 }
 
+/// `fell`: health has gone from above zero to zero while being watched (not just read as zero).
 pub fn render(s: Option<&State>, t: f32, flash: Option<Flash>, now: Instant) -> Vec<Entry> {
+    render_with(s, t, flash, now, true)
+}
+
+pub fn render_with(s: Option<&State>, t: f32, flash: Option<Flash>, now: Instant, fell: bool) -> Vec<Entry> {
     let Some(s) = s else { return Vec::new() };
+    if s.health == 0 && !fell {
+        return Vec::new(); // zero health we never saw drop: not to be trusted
+    }
     let mut out: Vec<Entry> = Vec::new();
     let mut put = |id: &str, c: [u8; 3], a: f32| {
         if let Some(k) = crate::protocol::key_by_id(id) {
@@ -160,13 +175,44 @@ pub fn render(s: Option<&State>, t: f32, flash: Option<Flash>, now: Instant) -> 
     for (i, id) in row.iter().enumerate() {
         put(id, mix(EMPTY_RUPEE, colour, (lit - i as f32).clamp(0.0, 1.0)), 0.9);
     }
+    // the tunic on Space, the time of day on the rest of the bottom row
+    if let Some(tunic) = s.tunic {
+        let c = match tunic {
+            2 => [230, 40, 20],  // Goron
+            3 => [30, 90, 255],  // Zora
+            _ => [20, 170, 40], // Kokiri
+        };
+        put("Space", c, 0.95);
+    }
+    let sky = sky_colour(s.day_time);
+    for id in ["LCtrl", "Win", "LAlt", "RAlt", "Menu", "RCtrl", "Fn"] {
+        put(id, sky, 0.9);
+    }
     add_flash(&mut out, flash, now);
     out
+}
+
+/// The sky for a time of day: night dark blue, dawn and dusk orange, day sky blue.
+pub fn sky_colour(day_time: u16) -> [u8; 3] {
+    const NIGHT: [u8; 3] = [8, 14, 60];
+    const GLOW: [u8; 3] = [255, 110, 20];
+    const DAY: [u8; 3] = [80, 170, 255];
+    let h = day_time as f32 / 65536.0 * 24.0; // hours
+    match h {
+        h if h < 5.0 || h >= 19.5 => NIGHT,
+        h if h < 6.5 => mix(NIGHT, GLOW, (h - 5.0) / 1.5),
+        h if h < 8.0 => mix(GLOW, DAY, (h - 6.5) / 1.5),
+        h if h < 17.0 => DAY,
+        h if h < 18.5 => mix(DAY, GLOW, (h - 17.0) / 1.5),
+        h => mix(GLOW, NIGHT, (h - 18.5) / 1.0),
+    }
 }
 
 /// Ship of Harkinian's Inventory, after its enlarged equipment structs (ItemEquips is 0x12 bytes
 /// there, not 0x0A): items at 0x8C, ammo at 0xA4, defenceHearts at 0xE7, gsTokens at 0xE8.
 const ITEMS_AT: usize = 0x8C;
+/// equips.equipment: the sword, shield, tunic and boots worn.
+const EQUIP_AT: usize = 0x88;
 const AMMO_AT: usize = 0xA4;
 const SCORE_BLOCK: usize = 0xEA;
 
@@ -323,6 +369,7 @@ pub fn run(launch: Option<Vec<String>>) -> i32 {
     let mut next_look = Instant::now();
     let mut said_permission = false;
     let mut said_waiting = false;
+    let mut alive = false;
     loop {
         if let Some(c) = child.as_mut() {
             if let Ok(Some(_)) = c.try_wait() {
@@ -378,7 +425,7 @@ pub fn run(launch: Option<Vec<String>>) -> i32 {
                 }
             }
             if let (Some(b), Some(m)) = (base, mem.as_ref()) {
-                let mut buf = [0u8; BLOCK];
+                let mut buf = [0u8; SCORE_BLOCK];
                 match m.read(b, &mut buf) {
                     Ok(()) => match parse(&buf) {
                         Some(s) => state = Some(s),
@@ -400,8 +447,14 @@ pub fn run(launch: Option<Vec<String>>) -> i32 {
                 flash = Some(Flash([0, 255, 80], now));
             }
         }
+        match &state {
+            Some(s) if s.health > 0 => alive = true,
+            None => alive = false,
+            _ => {}
+        }
         last = state.clone();
-        let layer = render(state.as_ref(), start.elapsed().as_secs_f32(), flash, now);
+        let fell = alive && state.as_ref().map(|s| s.health == 0).unwrap_or(false);
+        let layer = render_with(state.as_ref(), start.elapsed().as_secs_f32(), flash, now, fell);
         let changed = sent.as_ref().map(|(l, _)| l != &layer).unwrap_or(true);
         let stale = sent.as_ref().map(|(_, t)| t.elapsed() > Duration::from_millis(500)).unwrap_or(true);
         if (changed || stale) && (state.is_some() || sent.as_ref().map(|(l, _)| !l.is_empty()).unwrap_or(false)) {
@@ -419,19 +472,21 @@ pub fn watch_in_helper() {
     let me = std::process::id() as i32;
     let mut said = false;
     loop {
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(2));
         // a game whose launcher is a `kludgekit soh launch` is already being read
         let Some((pid, _)) = procmem::find(PROGRAM).into_iter().find(|(pid, _)| !launched_by_kludgekit(*pid, me)) else { continue };
         let Ok(mem) = Mem::open(pid) else {
             if !said {
-                eprintln!("Ship of Harkinian is running, but the helper isn't allowed to read it (start it through KludgeKit, or see README)");
+                status("Ship of Harkinian is running, but KludgeKit isn't allowed to read it. Settings \u{2192} Game data \u{2192} \
+                        Allow KludgeKit to read games (once), then it works however you start the game.");
                 said = true;
             }
             continue;
         };
         said = false;
-        eprintln!("Ship of Harkinian: reading the running game (pid {})", pid);
+        status(&format!("reading the running game (pid {}), started outside KludgeKit", pid));
         follow(mem);
+        status("the game closed");
     }
 }
 
@@ -461,6 +516,7 @@ fn follow(mem: Mem) {
     let mut flash: Option<Flash> = None;
     let mut sent: Option<(Vec<Entry>, Instant)> = None;
     let mut next_look = Instant::now();
+    let mut alive = false;
     loop {
         let now = Instant::now();
         if base.is_none() && now >= next_look {
@@ -473,7 +529,7 @@ fn follow(mem: Mem) {
         }
         let mut state = None;
         if let Some(b) = base {
-            let mut buf = [0u8; BLOCK];
+            let mut buf = [0u8; SCORE_BLOCK];
             match mem.read(b, &mut buf) {
                 Ok(()) => state = parse(&buf),
                 Err(Error::Gone) => break,
@@ -488,8 +544,14 @@ fn follow(mem: Mem) {
                 flash = Some(Flash(if s.health < prev.health { [255, 0, 0] } else { [0, 255, 80] }, now));
             }
         }
+        match &state {
+            Some(s) if s.health > 0 => alive = true,
+            None => alive = false,
+            _ => {}
+        }
         last = state.clone();
-        let layer = render(state.as_ref(), start.elapsed().as_secs_f32(), flash, now);
+        let fell = alive && state.as_ref().map(|s| s.health == 0).unwrap_or(false);
+        let layer = render_with(state.as_ref(), start.elapsed().as_secs_f32(), flash, now, fell);
         let changed = sent.as_ref().map(|(l, _)| l != &layer).unwrap_or(true);
         let stale = sent.as_ref().map(|(_, t)| t.elapsed() > Duration::from_millis(500)).unwrap_or(true);
         if (changed || stale) && (state.is_some() || sent.as_ref().map(|(l, _)| !l.is_empty()).unwrap_or(false)) {
@@ -711,6 +773,27 @@ mod tests {
         assert!(resolve_game(&empty.to_string_lossy()).unwrap_err().contains("no Ship of Harkinian"));
         assert!(resolve_game("/no/such/file").unwrap_err().contains("doesn't exist"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunic_time_of_day_and_falling() {
+        let mut b = block(48, 48, 0, 0, 0);
+        b[EQUIP_AT..EQUIP_AT + 2].copy_from_slice(&0x1211u16.to_le_bytes()); // Kokiri sword, Deku shield, Goron tunic, Kokiri boots
+        b[0x0C..0x0E].copy_from_slice(&0x8000u16.to_le_bytes()); // noon
+        let s = parse(&b).unwrap();
+        assert_eq!((s.tunic, s.day_time), (Some(2), 0x8000));
+        let l = render(Some(&s), 0.0, None, Instant::now());
+        assert_eq!(colour(&l, "Space"), Some([230, 40, 20]));
+        assert_eq!(colour(&l, "LCtrl"), Some([80, 170, 255])); // day
+        assert_eq!(sky_colour(0), [8, 14, 60]); // midnight
+        assert_ne!(sky_colour(0x4555), sky_colour(0)); // dawn glow
+        // nonsense equipment: no tunic shown
+        b[EQUIP_AT + 1] = 0x0F;
+        assert_eq!(parse(&b).unwrap().tunic, None);
+        // zero health is only "fell" once health was seen above zero
+        let dead = parse(&block(0, 48, 0, 0, 0)).unwrap();
+        assert!(render_with(Some(&dead), 0.0, None, Instant::now(), false).is_empty());
+        assert_eq!(render_with(Some(&dead), 0.0, None, Instant::now(), true).len(), crate::protocol::layout().len());
     }
 
     #[test]

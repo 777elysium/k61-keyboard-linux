@@ -415,6 +415,7 @@ pub fn run(words: &[String], flags: &std::collections::HashMap<String, String>, 
                 let s = crate::soh::State {
                     health: n(2, 48) as i16, capacity: n(3, 48) as i16, magic_level: n(4, 0) as i8,
                     magic: n(5, 0) as i8, rupees: n(6, 0) as i16, child: false, double_defense: false,
+                    tunic: Some(n(7, 1) as u8).filter(|t| (1..=3).contains(t)), day_time: n(8, 0x8000) as u16,
                 };
                 let layer = crate::soh::render(Some(&s), 0.0, None, std::time::Instant::now());
                 for k in protocol::layout() {

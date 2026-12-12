@@ -24,20 +24,38 @@ pub struct Region {
     pub end: u64,
 }
 
-/// Processes whose program is called `name` (e.g. "soh.elf"), with their parent PIDs.
+/// Processes whose program is called `name` (e.g. "soh.elf", or "bio4.exe" under Proton), by
+/// process name, program file or first command-line word (Proton's are Windows paths), with
+/// their parent PIDs. Case doesn't matter.
 pub fn find(name: &str) -> Vec<(i32, i32)> {
+    let name = name.to_lowercase();
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else { return out };
     for e in dir.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-        let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
-        let exe = std::fs::read_link(format!("/proc/{}/exe", pid)).ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
-        if comm.trim() == name || exe == name {
+        if names_of(pid).iter().any(|n| *n == name) {
             out.push((pid, parent(pid).unwrap_or(0)));
         }
     }
     out
+}
+
+/// A process's names: its comm, its program file's name, and its first command-line word.
+pub fn names_of(pid: i32) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(c) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
+        v.push(c.trim().to_lowercase());
+    }
+    if let Some(n) = std::fs::read_link(format!("/proc/{}/exe", pid)).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
+        v.push(n.trim_end_matches(" (deleted)").to_string());
+    }
+    if let Ok(cmd) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
+        if let Some(first) = cmd.split(|b| *b == 0).next().filter(|f| !f.is_empty()) {
+            let s = String::from_utf8_lossy(first).to_lowercase();
+            v.push(s.rsplit(['/', '\\']).next().unwrap_or("").to_string());
+        }
+    }
+    v
 }
 
 pub fn parent(pid: i32) -> Option<i32> {

@@ -196,32 +196,34 @@ Watcher purple; modded characters white), which also tints unlit slots.
 ## Ship of Harkinian
 
 KludgeKit shows Link's hearts, magic and rupees from Ship of Harkinian (the native Linux port
-of Ocarina of Time):
-
-1. In **Settings → Game data**, enter your Ship of Harkinian AppImage (or the folder it's in).
-   It has to be allowed to run (file manager: Properties → Permissions → Allow executing).
-2. Press **Launch Ship of Harkinian**, or **Add to app menu** for a "Ship of Harkinian
-   (KludgeKit)" launcher entry. From a terminal: `kludgekit soh launch /path/to/soh.appimage`.
-3. Load a save. The helper has to be running.
+of Ocarina of Time), however you start the game:
 
 | Keys | Show |
 | --- | --- |
 | 1–0, Q–P | hearts, two rows of ten like the game: full red (pinker with double defence), part hearts dimmer, empty containers dark; they pulse at one heart |
 | A row | the magic meter in green, once you have magic |
 | Z row | rupees in gold against the smallest wallet that holds them; green when full |
+| Space | your tunic: Kokiri green, Goron red, Zora blue |
+| Rest of the bottom row | the time of day: night blue, dawn and dusk orange, day sky blue |
 
 The board flashes red when you're hurt and green when you heal, and pulses red when Link falls.
+Link a profile to `soh.elf` on the Game tab to switch to it while you play.
 
 The game doesn't share this data, so KludgeKit reads it from the game's memory (read-only; it
-recognises the save data by its shape, so game updates don't need new addresses). Linux
-allows that when KludgeKit starts the game, which is why it's launched through KludgeKit: on
-Bazzite and most distributions (`kernel.yama.ptrace_scope = 1`) a program may only read the
-memory of programs it started, so other apps can't read, say, your browser's. To start the game
-any way you like instead (Steam, its own shortcut), give KludgeKit permission once and the helper
-finds the running game by itself: `sudo setcap cap_sys_ptrace=ep <the kludgekit program>` (redo
-after each update, since a new file loses it) or `sudo sysctl kernel.yama.ptrace_scope=0`
-(every program, until reboot). `~/.config/kludgekit/soh.log`
-says what it's doing.
+recognises the save data by its shape, so game updates don't need new addresses). On Bazzite and
+most distributions (`kernel.yama.ptrace_scope = 1`) a program may only read programs it started,
+so other apps can't read, say, your browser's memory. Two ways to work with that:
+
+- **Once:** **Settings → Game data → Allow KludgeKit to read games** (asks for your password;
+  `setcap cap_sys_ptrace=ep` on the KludgeKit program, needed again after replacing it with a new
+  build). Then the helper finds the running game by itself every 2 seconds, whether you start it
+  from Steam, a shortcut or a terminal. **Allow for all programs** turns the restriction off for
+  every program instead (survives updates, less safe).
+- **Without that:** start the game from KludgeKit (**Launch Ship of Harkinian**, the **Add to app
+  menu** entry, or `kludgekit soh launch /path/to/soh.appimage`), so it's KludgeKit's own child.
+
+`kludgekit soh doctor` checks every step (permission, process, save data, helper) while the game
+runs; `~/.config/kludgekit/soh.log` says what it's doing.
 
 Other connectors can use the same layer: send per-key colours to UDP `127.0.0.1:47663` (format
 in `src/overlay.rs`).

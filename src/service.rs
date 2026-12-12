@@ -218,6 +218,20 @@ pub fn spawn() {
     }
 }
 
+/// Stop the helper and start it again (e.g. so it picks up a new permission).
+pub fn restart_helper() {
+    if is_running() {
+        stop_old_helper();
+        for _ in 0..30 {
+            if !is_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    spawn();
+}
+
 /// Make sure the helper runs (and starts with the computer) exactly when settings need it.
 pub fn sync_with_settings(store: &Store) {
     if crate::store::simulating().is_some() {

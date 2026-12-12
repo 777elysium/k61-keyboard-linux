@@ -113,3 +113,60 @@ pub fn uinput_access() -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     Err("Macros work on Linux only for now.".into())
 }
+
+// ---------------------------------------------------------------- reading games' memory
+
+/// Whether KludgeKit (this program) may read the memory of games it didn't start: it has
+/// CAP_SYS_PTRACE (granted with setcap), or Yama's ptrace restriction is off.
+pub fn game_read_allowed() -> bool {
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").map(|s| s.trim().to_string());
+    if matches!(scope.as_deref(), Ok("0") | Err(_)) {
+        return true;
+    }
+    // CapPrm: capabilities this process may use; bit 19 is CAP_SYS_PTRACE
+    std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("CapPrm:")).map(|l| l[7..].trim().to_string()))
+        .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        .map(|caps| caps & (1 << 19) != 0)
+        .unwrap_or(false)
+}
+
+/// Give this KludgeKit program CAP_SYS_PTRACE (with the system password prompt), so its helper
+/// can read games however they were started. Replacing the program file (a new build) removes it.
+pub fn grant_game_read() -> (bool, String) {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return (false, "The KludgeKit AppImage can't be given this permission (it runs from a temporary mount). Use \
+                        \u{201c}Allow for all programs\u{201d} instead, or the tarball build.".into());
+    }
+    let Ok(exe) = std::env::current_exe() else { return (false, "Couldn't find the KludgeKit program.".into()) };
+    let exe = exe.to_string_lossy().to_string();
+    if which("pkexec").is_none() {
+        return (false, format!("No graphical password prompt (pkexec). In a terminal run: sudo setcap cap_sys_ptrace=ep '{}'", exe));
+    }
+    let setcap = ["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"].into_iter().find(|p| std::path::Path::new(p).exists()).unwrap_or("setcap");
+    match std::process::Command::new("pkexec").args([setcap, "cap_sys_ptrace=ep", &exe]).output() {
+        Ok(o) if o.status.success() => (true, "KludgeKit may now read games however you start them. The helper is restarting to use it.".into()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            (false, format!("Not granted ({}).", if err.is_empty() { "cancelled".into() } else { err }))
+        }
+        Err(e) => (false, format!("Not granted ({}).", e)),
+    }
+}
+
+/// Turn Yama's ptrace restriction off for every program, now and after reboots (a file in
+/// /etc/sysctl.d). Simpler than setcap and survives KludgeKit updates, but less safe.
+pub fn allow_all_ptrace() -> (bool, String) {
+    let script = "echo 'kernel.yama.ptrace_scope = 0' > /etc/sysctl.d/60-kludgekit-ptrace.conf && sysctl -w kernel.yama.ptrace_scope=0";
+    if which("pkexec").is_none() {
+        return (false, format!("No graphical password prompt (pkexec). In a terminal run: sudo sh -c \"{}\"", script));
+    }
+    match std::process::Command::new("pkexec").args(["sh", "-c", script]).output() {
+        Ok(o) if o.status.success() => (true, "Programs may now read each other's memory (until you delete /etc/sysctl.d/60-kludgekit-ptrace.conf).".into()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            (false, format!("Not changed ({}).", if err.is_empty() { "cancelled".into() } else { err }))
+        }
+        Err(e) => (false, format!("Not changed ({}).", e)),
+    }
+}
