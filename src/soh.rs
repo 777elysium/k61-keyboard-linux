@@ -164,6 +164,40 @@ pub fn render(s: Option<&State>, t: f32, flash: Option<Flash>, now: Instant) -> 
     out
 }
 
+/// Ship of Harkinian's Inventory, after its enlarged equipment structs (ItemEquips is 0x12 bytes
+/// there, not 0x0A): items at 0x8C, ammo at 0xA4, defenceHearts at 0xE7, gsTokens at 0xE8.
+const ITEMS_AT: usize = 0x8C;
+const AMMO_AT: usize = 0xA4;
+const SCORE_BLOCK: usize = 0xEA;
+
+/// How much a candidate looks like the live save, beyond its shape: health above zero, and an
+/// inventory that holds item numbers or "empty" (0xFF) in every slot. The best wins.
+pub fn score(b: &[u8]) -> i32 {
+    if b.len() < SCORE_BLOCK || parse(&b[..BLOCK]).is_none() {
+        return -1;
+    }
+    let health = i16::from_le_bytes([b[0x30], b[0x31]]);
+    let items = &b[ITEMS_AT..ITEMS_AT + 24];
+    let ammo = &b[AMMO_AT..AMMO_AT + 16];
+    let mut s = 0;
+    if health > 0 {
+        s += 4;
+    }
+    if health % 4 == 0 {
+        s += 1; // damage and healing come in quarter hearts
+    }
+    if items.iter().all(|i| *i == 0xFF || *i < 0x80) && items.iter().any(|i| *i == 0xFF) && !items.iter().all(|i| *i == 0) {
+        s += 4; // a real inventory: item numbers, and at least one empty slot
+    }
+    if ammo.iter().all(|a| (*a as i8) >= 0 && *a <= 99) {
+        s += 1;
+    }
+    if b[0xE7] <= 20 && i16::from_le_bytes([b[0xE8], b[0xE9]]) as u16 <= 100 {
+        s += 1; // defence hearts, gold skulltulas
+    }
+    s
+}
+
 /// Every place in the program's data that looks like a loaded gSaveContext (4-byte aligned).
 pub fn candidates(mem: &Mem) -> Result<Vec<u64>, Error> {
     const CHUNK: u64 = 4 << 20;
@@ -191,10 +225,21 @@ pub fn candidates(mem: &Mem) -> Result<Vec<u64>, Error> {
     Ok(out)
 }
 
-/// Find gSaveContext. If more than one place fits (very unlikely), the first is used; the
-/// next frames' checks drop it if it stops looking like a save.
+/// Find gSaveContext: of the places with its shape, the one that scores best (it must have
+/// health). The next frames' checks drop it if it stops looking like a save.
 pub fn locate(mem: &Mem) -> Result<Option<u64>, Error> {
-    Ok(candidates(mem)?.into_iter().next())
+    let mut best: Option<(i32, u64)> = None;
+    for c in candidates(mem)? {
+        let mut b = [0u8; SCORE_BLOCK];
+        if mem.read(c, &mut b).is_err() {
+            continue;
+        }
+        let s = score(&b);
+        if s >= 5 && best.map(|(bs, _)| s > bs).unwrap_or(true) {
+            best = Some((s, c));
+        }
+    }
+    Ok(best.map(|(_, c)| c))
 }
 
 fn status(msg: &str) {
@@ -519,10 +564,11 @@ pub fn doctor() -> i32 {
         println!("  program data: {} regions, {} MB", regions.len(), size / (1 << 20));
         let found = candidates(&mem).unwrap_or_default();
         println!("  places shaped like the save data: {}", found.len());
-        for c in found.iter().take(8) {
-            let mut b = [0u8; BLOCK];
+        for c in found.iter().take(12) {
+            let mut b = [0u8; SCORE_BLOCK];
             if mem.read(*c, &mut b).is_ok() {
-                println!("    at {:#x}: {}", c, explain(&b));
+                let items: Vec<String> = b[ITEMS_AT..ITEMS_AT + 24].iter().map(|x| format!("{:02x}", x)).collect();
+                println!("    at {:#x}: score {} - {}\n      items {}", c, score(&b), explain(&b[..BLOCK]), items.join(" "));
             }
         }
         if found.is_empty() {
@@ -587,7 +633,10 @@ mod tests {
 
     /// A save block like gSaveContext's start: adult Link, 6 of 10 hearts and a half, magic.
     pub fn block(health: i16, capacity: i16, magic_level: i8, magic: i8, rupees: i16) -> Vec<u8> {
-        let mut b = vec![0u8; BLOCK];
+        let mut b = vec![0u8; SCORE_BLOCK];
+        for (i, v) in b[ITEMS_AT..ITEMS_AT + 24].iter_mut().enumerate() {
+            *v = if i < 3 { i as u8 } else { 0xFF }; // a few items, the rest empty
+        }
         b[0x3A] = (magic_level > 0) as u8; // isMagicAcquired
         b[0x04..0x08].copy_from_slice(&0i32.to_le_bytes()); // adult
         b[0x1C..0x22].copy_from_slice(b"ZELDAZ");
@@ -662,6 +711,19 @@ mod tests {
         assert!(resolve_game(&empty.to_string_lossy()).unwrap_err().contains("no Ship of Harkinian"));
         assert!(resolve_game("/no/such/file").unwrap_err().contains("doesn't exist"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_live_save_outscores_lookalikes() {
+        let real = block(84, 96, 0, 0, 0);
+        let mut no_health = block(0, 256, 0, 0, 0);
+        no_health[ITEMS_AT..ITEMS_AT + 24].fill(0);
+        let mut junk_items = block(1, 256, 0, 0, 256);
+        junk_items[ITEMS_AT..ITEMS_AT + 24].copy_from_slice(&[0x9a; 24]);
+        assert!(score(&real) > score(&no_health) && score(&real) > score(&junk_items));
+        assert!(score(&real) >= 9, "{}", score(&real));
+        assert!(score(&no_health) < 5); // never chosen
+        assert_eq!(score(&real[..BLOCK]), -1); // too short to judge
     }
 
     #[test]
